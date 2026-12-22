@@ -31,6 +31,13 @@ public class CoreTest {
         eq("parse empty", 0, Cfg.parse("").size());
         eq("parse junk", 0, Cfg.parse("abc,,-").size());
 
+        /* 23:59 终点按「到当天结束」规范成 1440 */
+        List<int[]> p2359 = Cfg.parse("0-1439");
+        eq("parse 23:59 end -> 1440", 1440, p2359.get(0)[1]);
+        eq("cover 23:59 hour23 full", 60, Cfg.coveredMinutes(p2359, 1380, 1440));
+        eqTrue("ratio 23:59 = 1", Math.abs(Cfg.coverageRatio(p2359) - 1.0) < 1e-9);
+        eq("parse 1439-1439 stays zero-len", 1439, Cfg.parse("1439-1439").get(0)[1]);
+
         // overlap: 普通窗口
         eq("cover hour0 half", 30, Cfg.coveredMinutes(w(30, 420), 0, 60));
         eq("cover hour1 full", 60, Cfg.coveredMinutes(w(30, 420), 60, 120));

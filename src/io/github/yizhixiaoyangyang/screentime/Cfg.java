@@ -95,6 +95,8 @@ public final class Cfg {
                 if (a > 1440) a = 1440;
                 if (b < 0) b = 0;
                 if (b > 1440) b = 1440;
+                /* UI 里选「23:59」表达的是「到当天结束」：终点 1439 规范为 1440（整天） */
+                if (b == 1439 && a != 1439) b = 1440;
                 out.add(new int[]{a, b});
             } catch (NumberFormatException ignored) {
             }

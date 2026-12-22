@@ -5,6 +5,9 @@ import android.os.Build;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -60,6 +63,12 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile int sProbeCN;
     private static final String CLS_UNLOCK =
             "com.xiaomi.misettings.features.screentime.data.model.UnlockUsage";
+    private static final String CLS_DEVICE =
+            "com.xiaomi.misettings.features.screentime.data.model.DeviceAppUsage";
+    private static final String CLS_APP =
+            "com.xiaomi.misettings.features.screentime.data.model.AppUsage";
+    private static final String CLS_CAT =
+            "com.xiaomi.misettings.features.screentime.data.model.CategoryUsage";
     /** 分类字段的「未定义」口径（探针实测：categoryId 是资源名，categoryType 是纯类型名） */
     private static final String CAT_UNDEFINED_ID = "usagestats_app_category_miui_undefined";
     private static final String CAT_UNDEFINED_TYPE = "undefined";
@@ -78,6 +87,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile long sCfgAt;
     private static volatile long sNotifyAt;
     private static volatile int sApplyLog;
+    private static volatile int sUnlockLog;
     private static volatile int sCfgLog;
     private static volatile int sAddLog;
 
@@ -110,6 +120,26 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final Map<Class<?>, Model> UNLOCKS = new ConcurrentHashMap<>();
     private static final Map<Class<?>, Method> DETAILS = new ConcurrentHashMap<>();
 
+    // ---- 通用锚点（2026-12-23）：不依赖 xa.g / id.c 等混淆名 ----
+    /** 已 hook 的 类名#方法名（快路径与通用扫描共用，防重复挂） */
+    private static final Set<String> HOOKED_METHODS =
+            Collections.synchronizedSet(new HashSet<String>());
+    private static final ThreadLocal<HookState> HOOK_STATE = new ThreadLocal<HookState>() {
+        @Override
+        protected HookState initialValue() {
+            return new HookState();
+        }
+    };
+    private static final ThreadLocal<Boolean> CLASSLOAD_BUSY = new ThreadLocal<Boolean>();
+    private static volatile ClassLoader sClassLoader;
+    private static volatile Class<?> sContinuationCls;
+    private static volatile Class<?> sDeviceCls;
+    private static volatile Class<?> sUnlockCls;
+    private static volatile Class<?> sAppCls;
+    private static volatile Class<?> sCatCls;
+    private static volatile boolean sClassLoadWatched;
+    private static volatile boolean sScanScheduled;
+
     @Override
     public void handleLoadPackage(LoadPackageParam lp) {
         if (!"com.xiaomi.misettings".equals(lp.packageName)) return;
@@ -130,6 +160,13 @@ public class HookEntry implements IXposedHookLoadPackage {
 
         hookQuery(lp.classLoader, "xa.g", "b");
         hookQuery(lp.classLoader, "id.c", "x");
+        /* 解锁仓库层：id.c#x 内部调它；就算 id.c#x 以后改名，解锁也能在这里被裁（QueryHook 嵌套保护防双裁） */
+        hookQuery(lp.classLoader, "xa.u", "b");
+
+        // 通用锚点：快路径之外再装一套「按结构特征找查询入口」，旧名失效也能自动接上
+        sClassLoader = lp.classLoader;
+        installClassLoadWatcher(lp.classLoader);
+        scheduleGenericScan(lp.classLoader);
 
         if (PROBE) {
             // 单应用详情页走 xa.g#c（内部两次调 b），挂一条只打日志的探针确认它拿到的是什么
@@ -168,44 +205,479 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + "ANCHOR_LOST " + className + " " + t);
             return;
         }
-        int[] hits = {0};
         try {
-            XposedBridge.hookAllMethods(cls, methodName, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    hits[0]++;
-                    try {
-                        Object r = param.getResult();
-                        if (PROBE) probeResult(r);
-                        if (r == null || r instanceof Throwable) return;
-                        boolean isList = r instanceof List;
-                        boolean isUnlock = CLS_UNLOCK.equals(r.getClass().getName());
-                        if (!isList && !isUnlock) return;
-                        if (isList && ((List<?>) r).isEmpty()) return;
-
-                        loadConfig();
-                        // 什么都不配、也不加成 → 一个数都不动（fail-closed：配置读不到就不生效）
-                        if (!sLoaded || !sEnabled
-                                || (sWindows.isEmpty() && sHideApps.isEmpty()
-                                && sCapMinutes <= 0 && !hasAdd())) return;
-                        // 生效范围：每次 apply 前判一次，不命中就原样返回
-                        if (!Cfg.shouldApply(sScope, sWeekdays, sToday, java.util.Calendar.getInstance())) {
-                            return;
-                        }
-
-                        Object out = isList ? trimUsageList((List<?>) r) : trimUnlockUsage(r);
-                        if (out != r) param.setResult(out);
-                    } catch (Throwable t) {
-                        XposedBridge.log(TAG + "transform error: " + t);
-                        postAlert("transform: " + t);
-                    }
-                }
-            });
+            XposedBridge.hookAllMethods(cls, methodName, new QueryHook());
         } catch (Throwable t) {
             XposedBridge.log(TAG + "ANCHOR_LOST " + className + "#" + methodName + " " + t);
             return;
         }
+        HOOKED_METHODS.add(className + "#" + methodName);
         XposedBridge.log(TAG + "hooked " + className + "#" + methodName);
+    }
+
+    // ------------------------------------------------------------ 通用锚点
+
+    /** 每线程保存 hook 调用栈深度与「内层是否已经改过结果」。 */
+    private static final class HookState {
+        int depth;
+        boolean innerTransformed;
+    }
+
+    /**
+     * 统一的结果处理 hook：
+     *   - 支持 List<DeviceAppUsage>、单个 DeviceAppUsage、UnlockUsage；
+     *   - 嵌套调用时只让最内层真正改数据。外层若自己又返回模型对象（例如聚合了内层
+     *     已裁过的列表），就继承内层结果、不再二次裁剪/二次加成。
+     *   - 外层如果返回的不是模型对象（详情页包装对象等），内层的修改照常生效。
+     */
+    private static final class QueryHook extends XC_MethodHook {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam param) {
+            HookState st = HOOK_STATE.get();
+            if (st.depth == 0) st.innerTransformed = false;
+            st.depth++;
+        }
+
+        @Override
+        protected void afterHookedMethod(MethodHookParam param) {
+            HookState st = HOOK_STATE.get();
+            if (st.depth > 0) st.depth--;
+            boolean outermost = st.depth == 0;
+            try {
+                if (!outermost) {
+                    if (handleQueryResult(param)) st.innerTransformed = true;
+                } else {
+                    boolean skip = st.innerTransformed;
+                    st.innerTransformed = false;
+                    if (!skip) handleQueryResult(param);
+                }
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "transform error: " + t);
+                postAlert("transform: " + t);
+            }
+        }
+    }
+
+    private static boolean handleQueryResult(XC_MethodHook.MethodHookParam param) throws Exception {
+        Object r = param.getResult();
+        if (PROBE) probeResult(r);
+        if (r == null || r instanceof Throwable) return false;
+        boolean isList = r instanceof List;
+        boolean isUnlock = isUnlockUsage(r);
+        boolean isDev = !isList && isDeviceUsage(r);
+        if (isList && !isDeviceList((List<?>) r)) return false;
+        if (!isList && !isUnlock && !isDev) return false;
+        if (isList && ((List<?>) r).isEmpty()) return false;
+
+        loadConfig();
+        // 什么都不配、也不加成 → 一个数都不动（fail-closed：配置读不到就不生效）
+        if (!sLoaded || !sEnabled
+                || (sWindows.isEmpty() && sHideApps.isEmpty()
+                && sCapMinutes <= 0 && !hasAdd())) return false;
+        // 生效范围：每次 apply 前判一次，不命中就原样返回
+        if (!Cfg.shouldApply(sScope, sWeekdays, sToday, java.util.Calendar.getInstance())) {
+            return false;
+        }
+
+        Object out;
+        if (isList) out = trimUsageList((List<?>) r);
+        else if (isUnlock) out = trimUnlockUsage(r);
+        else out = trimDeviceAppUsage(r);
+        if (out != r) {
+            param.setResult(out);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isUnlockUsage(Object r) {
+        if (r == null) return false;
+        Class<?> u = sUnlockCls;
+        if (u != null) return u.isInstance(r);
+        return CLS_UNLOCK.equals(r.getClass().getName());
+    }
+
+    private static boolean isDeviceUsage(Object r) {
+        if (r == null) return false;
+        Class<?> d = sDeviceCls;
+        if (d != null) return d.isInstance(r);
+        return CLS_DEVICE.equals(r.getClass().getName());
+    }
+
+    private static boolean isDeviceList(List<?> list) {
+        if (list == null || list.isEmpty()) return false;
+        Object first = null;
+        for (Object o : list) {
+            if (o != null) {
+                first = o;
+                break;
+            }
+        }
+        return first != null && isDeviceUsage(first);
+    }
+
+    /** 监听 ClassLoader.loadClass：模型类一露头就记住，供通用扫描与运行时判定使用。 */
+    private static void installClassLoadWatcher(final ClassLoader appCl) {
+        if (sClassLoadWatched) return;
+        sClassLoadWatched = true;
+        try {
+            XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject != appCl) return;
+                    Object r = param.getResult();
+                    if (!(r instanceof Class)) return;
+                    Boolean busy = CLASSLOAD_BUSY.get();
+                    if (busy != null && busy.booleanValue()) return;
+                    CLASSLOAD_BUSY.set(Boolean.TRUE);
+                    try {
+                        onClassLoaded((Class<?>) r);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        CLASSLOAD_BUSY.set(Boolean.FALSE);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ANCHOR_GENERIC classload watch failed: " + t);
+        }
+    }
+
+    private static void onClassLoaded(Class<?> c) {
+        String n = c.getName();
+        if (sDeviceCls == null && n.endsWith(".DeviceAppUsage")) sDeviceCls = c;
+        if (sUnlockCls == null && n.endsWith(".UnlockUsage")) sUnlockCls = c;
+        if (sAppCls == null && n.endsWith(".AppUsage")) sAppCls = c;
+        if (sCatCls == null && n.endsWith(".CategoryUsage")) sCatCls = c;
+    }
+
+    private static void scheduleGenericScan(final ClassLoader cl) {
+        if (sScanScheduled) return;
+        sScanScheduled = true;
+        try {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(1500);
+                    } catch (Throwable ignored) {
+                    }
+                    for (int i = 0; i < 25 && sCtx == null; i++) {
+                        try {
+                            Thread.sleep(200);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    runGenericScan(cl);
+                }
+            }, "eta-anchor-scan");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ANCHOR_GENERIC schedule failed: " + t);
+        }
+    }
+
+    private static void runGenericScan(ClassLoader cl) {
+        try {
+            resolveModels(cl);
+            if (sDeviceCls == null && sUnlockCls == null) {
+                XposedBridge.log(TAG + "ANCHOR_GENERIC models missing; keep old anchors only");
+                return;
+            }
+            String[] apks = apkPaths();
+            if (apks.length == 0) {
+                XposedBridge.log(TAG + "ANCHOR_GENERIC no apk path; skip");
+                return;
+            }
+            String[] descs = modelDescriptors();
+            List<DexAnchors.Hit> hits = DexAnchors.scan(apks, descs);
+            int hooked = 0;
+            for (DexAnchors.Hit h : hits) {
+                hooked += inspectHit(h, cl);
+            }
+            XposedBridge.log(TAG + "ANCHOR_GENERIC scan hits=" + hits.size()
+                    + " hooked=" + hooked
+                    + " device=" + (sDeviceCls == null ? "-" : sDeviceCls.getName())
+                    + " unlock=" + (sUnlockCls == null ? "-" : sUnlockCls.getName()));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ANCHOR_GENERIC scan failed: " + t);
+        }
+    }
+
+    private static int inspectHit(DexAnchors.Hit hit, ClassLoader cl) {
+        int n = 0;
+        try {
+            Class<?> c = Class.forName(hit.className, false, cl);
+            if (isSkippedClass(c)) return 0;
+            for (Method m : c.getDeclaredMethods()) {
+                if (!m.getName().equals(hit.methodName)) continue;
+                if (!descriptorOf(m.getReturnType()).equals(hit.descriptor)) continue;
+                if (!isGenericCandidate(m)) continue;
+                if (hookGeneric(c, m)) n++;
+            }
+        } catch (Throwable ignored) {
+        }
+        return n;
+    }
+
+    private static boolean hookGeneric(Class<?> c, Method m) {
+        String key = c.getName() + "#" + m.getName();
+        if (!HOOKED_METHODS.add(key)) return false;
+        try {
+            XposedBridge.hookMethod(m, new QueryHook());
+            XposedBridge.log(TAG + "ANCHOR_GENERIC hooked " + key);
+            return true;
+        } catch (Throwable t) {
+            HOOKED_METHODS.remove(key);
+            XposedBridge.log(TAG + "ANCHOR_GENERIC hook failed " + key + " " + t);
+            return false;
+        }
+    }
+
+    private static boolean isGenericCandidate(Method m) {
+        int mod = m.getModifiers();
+        if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) return false;
+        if (m.isSynthetic() || m.isBridge()) return false;
+        String name = m.getName();
+        if ("<init>".equals(name) || "<clinit>".equals(name)) return false;
+        if ("invokeSuspend".equals(name) || "create".equals(name) || "invoke".equals(name)) return false;
+        if (name.startsWith("access$")) return false;
+        Class<?> dc = m.getDeclaringClass();
+        if (isSkippedClass(dc)) return false;
+        Class<?> rt = m.getReturnType();
+        if (rt == Object.class) {
+            Class<?>[] ps = m.getParameterTypes();
+            if (ps.length < 2) return false;        /* 至少一个业务参数 + 末尾 Continuation；排除无参 UI 状态聚合 */
+            /* 不能用类名字符串判：这个 APK 里续体被 R8 混淆成 pg.c（pg.c extends pg.a implements kotlin.coroutines.Continuation） */
+            if (!isContinuationParam(ps[ps.length - 1])) return false;
+            return true;
+        }
+        if (sDeviceCls != null && sDeviceCls.isAssignableFrom(rt)) return true;
+        if (sUnlockCls != null && sUnlockCls.isAssignableFrom(rt)) return true;
+        if (sDeviceCls == null && rt.getName().equals(CLS_DEVICE)) return true;
+        if (sUnlockCls == null && rt.getName().equals(CLS_UNLOCK)) return true;
+        if (List.class.isAssignableFrom(rt)) return listElementIsDevice(m);
+        return false;
+    }
+
+    /**
+     * 末参是不是 Kotlin 续体：先按真正的类型继承判（Continuation 常被混淆成 pg.c），
+     * 再按类名/继承链兜底；全程几乎只读反射，加载失败也不影响筛选其他方法。
+     */
+    private static boolean isContinuationParam(Class<?> t) {
+        if (t == null) return false;
+        try {
+            Class<?> k = loadContinuation(t);
+            if (k != null && (k == t || k.isAssignableFrom(t))) return true;
+        } catch (Throwable ignored) {
+        }
+        return isContinuationByName(t, 0);
+    }
+
+    private static Class<?> loadContinuation(Class<?> t) {
+        Class<?> k = sContinuationCls;
+        if (k != null) return k;
+        ClassLoader l = t.getClassLoader();
+        if (l == null) l = sClassLoader;
+        if (l == null) return null;
+        try {
+            /* initialize=false：只拿类型，不触发任何类初始化 */
+            Class<?> c = Class.forName("kotlin.coroutines.Continuation", false, l);
+            sContinuationCls = c;
+            return c;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 类名/继承链兜底：pg.c → pg.a → kotlin.coroutines.Continuation 也能认出来。 */
+    private static boolean isContinuationByName(Class<?> t, int depth) {
+        if (t == null || depth > 8) return false;
+        String n = t.getName();
+        if ("kotlin.coroutines.Continuation".equals(n) || n.endsWith(".Continuation")) return true;
+        try {
+            for (Class<?> itf : t.getInterfaces()) {
+                if (isContinuationByName(itf, depth + 1)) return true;
+            }
+            return isContinuationByName(t.getSuperclass(), depth + 1);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isSkippedClass(Class<?> c) {
+        String n = c.getName();
+        if (n.startsWith("java.") || n.startsWith("javax.") || n.startsWith("android.")
+                || n.startsWith("androidx.") || n.startsWith("kotlin.")
+                || n.startsWith("kotlinx.") || n.startsWith("de.robv.")
+                || n.startsWith("io.github.") || n.startsWith("dalvik.")
+                || n.startsWith("libcore.") || n.startsWith("org.jetbrains.")) return true;
+        String simple = c.getSimpleName();
+        if (simple.endsWith("Kt") || n.contains("$")) return true;
+        Class<?> model = sDeviceCls != null ? sDeviceCls : sUnlockCls;
+        if (model != null) {
+            String mn = model.getName();
+            int dot = mn.lastIndexOf('.');
+            if (dot > 0 && n.startsWith(mn.substring(0, dot + 1))) return true;
+        }
+        String pkg = "com.xiaomi.misettings.features.screentime.data.model.";
+        return n.startsWith(pkg);
+    }
+
+    private static boolean listElementIsDevice(Method m) {
+        Type g = m.getGenericReturnType();
+        if (!(g instanceof ParameterizedType)) return false;
+        Type[] args = ((ParameterizedType) g).getActualTypeArguments();
+        if (args.length != 1) return false;
+        Type a = args[0];
+        if (a instanceof Class) {
+            Class<?> e = (Class<?>) a;
+            if (sDeviceCls != null) return sDeviceCls.isAssignableFrom(e);
+            return e.getName().equals(CLS_DEVICE);
+        }
+        return false;
+    }
+
+    private static String descriptorOf(Class<?> c) {
+        if (c == void.class) return "V";
+        if (c == boolean.class) return "Z";
+        if (c == byte.class) return "B";
+        if (c == char.class) return "C";
+        if (c == short.class) return "S";
+        if (c == int.class) return "I";
+        if (c == long.class) return "J";
+        if (c == float.class) return "F";
+        if (c == double.class) return "D";
+        if (c.isArray()) return "[" + descriptorOf(c.getComponentType());
+        return "L" + c.getName().replace('.', '/') + ";";
+    }
+
+    private static void resolveModels(ClassLoader cl) {
+        String[] known = {CLS_DEVICE, CLS_UNLOCK, CLS_APP, CLS_CAT};
+        for (String n : known) {
+            try {
+                Class<?> c = Class.forName(n, false, cl);
+                if (CLS_DEVICE.equals(n) && sDeviceCls == null) sDeviceCls = c;
+                else if (CLS_UNLOCK.equals(n) && sUnlockCls == null) sUnlockCls = c;
+                else if (CLS_APP.equals(n) && sAppCls == null) sAppCls = c;
+                else if (CLS_CAT.equals(n) && sCatCls == null) sCatCls = c;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sDeviceCls != null && sUnlockCls != null && sAppCls != null && sCatCls != null) return;
+        // 名称全被改名时的结构化兜底：按 getter 形状扫一遍 dex 类名
+        try {
+            List<String> names = DexAnchors.listClasses(apkPaths());
+            for (String n : names) {
+                if (n.startsWith("java.") || n.startsWith("android.")
+                        || n.startsWith("androidx.") || n.startsWith("kotlin.")
+                        || n.startsWith("com.google.") || n.startsWith("io.github.")) continue;
+                if (n.contains("$")) continue;
+                try {
+                    Class<?> c = Class.forName(n, false, cl);
+                    if (sDeviceCls == null && looksLikeDevice(c)) sDeviceCls = c;
+                    if (sUnlockCls == null && looksLikeUnlock(c)) sUnlockCls = c;
+                    if (sAppCls == null && looksLikeAppUsage(c)) sAppCls = c;
+                    if (sCatCls == null && looksLikeCategoryUsage(c)) sCatCls = c;
+                    if (sDeviceCls != null && sUnlockCls != null
+                            && sAppCls != null && sCatCls != null) break;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean looksLikeDevice(Class<?> c) {
+        try {
+            if (c.isInterface() || Modifier.isAbstract(c.getModifiers())) return false;
+            if (c.getMethod("getTotalDuration").getReturnType() != long.class) return false;
+            if (!List.class.isAssignableFrom(c.getMethod("getDetail").getReturnType())) return false;
+            if (!Map.class.isAssignableFrom(c.getMethod("getAppDetail").getReturnType())) return false;
+            if (!Map.class.isAssignableFrom(c.getMethod("getCategoryDetail").getReturnType())) return false;
+            c.getConstructor(long.class, List.class, Map.class, Map.class, long.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean looksLikeUnlock(Class<?> c) {
+        try {
+            if (c.isInterface() || Modifier.isAbstract(c.getModifiers())) return false;
+            if (c.getMethod("getUnlockTimes").getReturnType() != int.class) return false;
+            if (!List.class.isAssignableFrom(c.getMethod("getUnlocks").getReturnType())) return false;
+            if (c.getMethod("getFirstTime").getReturnType() != long.class) return false;
+            c.getConstructor(int.class, List.class, int.class, long.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean looksLikeAppUsage(Class<?> c) {
+        try {
+            if (c.isInterface() || Modifier.isAbstract(c.getModifiers())) return false;
+            if (c.getMethod("getUseTime").getReturnType() != long.class) return false;
+            if (c.getMethod("getPkgName").getReturnType() != String.class) return false;
+            if (!List.class.isAssignableFrom(c.getMethod("getDetail").getReturnType())) return false;
+            c.getConstructor(String.class, long.class, String.class, String.class, List.class, long.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean looksLikeCategoryUsage(Class<?> c) {
+        try {
+            if (c.isInterface() || Modifier.isAbstract(c.getModifiers())) return false;
+            if (c.getMethod("getUseTime").getReturnType() != long.class) return false;
+            if (c.getMethod("getCategoryId").getReturnType() != String.class) return false;
+            if (!List.class.isAssignableFrom(c.getMethod("getDetail").getReturnType())) return false;
+            c.getConstructor(String.class, String.class, long.class, List.class, long.class, List.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String[] apkPaths() {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        Context ctx = sCtx;
+        if (ctx != null) {
+            try {
+                android.content.pm.ApplicationInfo ai = ctx.getApplicationInfo();
+                if (ai != null) {
+                    if (ai.sourceDir != null) out.add(ai.sourceDir);
+                    if (ai.publicSourceDir != null) out.add(ai.publicSourceDir);
+                    String[] splits = ai.splitSourceDirs;
+                    if (splits == null) splits = ai.splitPublicSourceDirs;
+                    if (splits != null) {
+                        for (String s : splits) {
+                            if (s != null) out.add(s);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out.toArray(new String[out.size()]);
+    }
+
+    private static String[] modelDescriptors() {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        addModelDescs(out, sDeviceCls, CLS_DEVICE);
+        addModelDescs(out, sUnlockCls, CLS_UNLOCK);
+        addModelDescs(out, sAppCls, CLS_APP);
+        addModelDescs(out, sCatCls, CLS_CAT);
+        return out.toArray(new String[out.size()]);
+    }
+
+    private static void addModelDescs(Set<String> out, Class<?> c, String fallback) {
+        String n = c != null ? c.getName() : fallback;
+        out.add("L" + n.replace('.', '/') + ";");
+        out.add("L" + (n + "Kt").replace('.', '/') + ";");
     }
 
     // ------------------------------------------------------------ 配置
@@ -1346,7 +1818,8 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     /** 元素里 AppUsage 的类：先用已有实例，再看 getAppDetail 的泛型签名，最后按同包类名兜底。 */
     private static Class<?> resolveAppClass(Class<?> devCl, Map<?, ?> apps, Map<?, ?> cats) {
-        Class<?> cl = firstValueClass(apps);
+        Class<?> cl = sAppCls;
+        if (cl == null) cl = firstValueClass(apps);
         if (cl == null) cl = firstInnerAppClass(cats);
         if (cl == null && devCl != null) cl = valueClassOf(deviceModel(devCl).apps);
         if (cl == null && devCl != null) cl = siblingClass("AppUsage", devCl);
@@ -1354,7 +1827,8 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static Class<?> resolveCatClass(Class<?> devCl, Map<?, ?> cats) {
-        Class<?> cl = firstValueClass(cats);
+        Class<?> cl = sCatCls;
+        if (cl == null) cl = firstValueClass(cats);
         if (cl == null && devCl != null) cl = valueClassOf(deviceModel(devCl).cats);
         if (cl == null && devCl != null) cl = siblingClass("CategoryUsage", devCl);
         return cl;
@@ -1395,12 +1869,14 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     /**
-     * 按「UnlockUsage 同包」的类名兜底：探针确认几个 model 在同一个包里。
+     * 按「模型同包」的类名兜底：探针确认几个 model 在同一个包里。
      * 只有在元素里一个实例都找不到时才走到这里（正常不会）。
      */
     private static Class<?> siblingClass(String simple, Class<?> devCl) {
         try {
-            String pkg = CLS_UNLOCK.substring(0, CLS_UNLOCK.lastIndexOf('.') + 1);
+            Class<?> model = sDeviceCls != null ? sDeviceCls : sUnlockCls;
+            String base = model != null ? model.getName() : CLS_UNLOCK;
+            String pkg = base.substring(0, base.lastIndexOf('.') + 1);
             return XposedHelpers.findClass(pkg + simple, devCl.getClassLoader());
         } catch (Throwable t) {
             return null;
@@ -1517,7 +1993,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                 newFirst = first;
             } else if (baseSum == 0) {
                 newFirst = 0L;
-            } else if (first > 0 && inAnyWindow(wins, first)) {
+            } else if (first > 0 && inAnyWindow(wins, first) && Cfg.isHourlyBuckets(n)) {
+                /* firstNonZeroHour 返回的是「第几个桶」：只有 24 小时桶（含 7 天×24）才有小时含义；
+                   周/月视图（每天一个数）没有小时分布，保留原 first，不能把天序号当 HOUR_OF_DAY 写 */
                 int h = firstNonZeroHour(out);
                 if (h < 0) {
                     newFirst = 0L;
@@ -1531,6 +2009,10 @@ public class HookEntry implements IXposedHookLoadPackage {
                     newFirst = cal.getTimeInMillis();
                 }
             }
+        }
+        if (sUnlockLog < 8) {
+            sUnlockLog++;
+            XposedBridge.log(TAG + "unlock apply n=" + n + " times " + times + " -> " + sum);
         }
         return m.unlockCtor.newInstance(sum, out, newLast, newFirst);
     }
@@ -1569,7 +2051,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static void probeResult(Object r) {
         if (r == null || r instanceof Throwable) return;
         boolean isList = r instanceof List;
-        boolean isUnlock = CLS_UNLOCK.equals(r.getClass().getName());
+        boolean isUnlock = isUnlockUsage(r);
         // 挂起函数没走"直接返回"分支时会返回 COROUTINE_SUSPENDED(og.a)，那种不值一条日志，也不能占限额
         if (!isList && !isUnlock) return;
         long now = System.currentTimeMillis();
@@ -1628,7 +2110,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                 return;
             }
             Class<?> cl = r.getClass();
-            if (CLS_UNLOCK.equals(cl.getName())) {
+            if (isUnlockUsage(r)) {
                 Model m = unlockModel(cl);
                 Object u = m.unlocks == null ? null : m.unlocks.invoke(r);
                 XposedBridge.log(TAG + "PROBE unlock n=" + (u instanceof List ? ((List<?>) u).size() : -1)
