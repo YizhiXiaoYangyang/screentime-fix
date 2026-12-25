@@ -192,9 +192,7 @@ public final class Cfg {
     /**
      * 一天里「整小时被隐藏时段盖住」的小时数（0..24）。
      *
-     * 口径必须跟 trimDetail 一致：那边就是这么判断「这一小时被清空」的（coveredMinutes 先求和再封顶）。
-     * 用逐分钟并集算出来的精确值，在「同一小时内两段窗口重叠」时会偏小，
-     * 但那个值不是生产语义——加成要避开的是 trimDetail 真正清成 0 的小时，不是理论并集。
+     * 口径必须跟 trimDetail 一致：那边就是这么判断「这一小时被清空」的（coveredMinutes 现在就是逐分钟并集）。
      */
     public static int fullyCoveredHours(List<int[]> wins) {
         if (wins == null || wins.isEmpty()) return 0;

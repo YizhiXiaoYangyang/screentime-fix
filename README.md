@@ -40,7 +40,7 @@
 - 恢复方式（三选一）：
   1. LSPosed / Vector 管理器 → 模块 → 我真没玩手机 → 打开
   2. 系统设置 → 应用 → 我真没玩手机 → 打开
-  3. adb 兜底：`am start -n io.github.yizhixiaoyangyang.screentime/.MainActivity`，或直接把组件改回启用：`pm setComponentEnabledSetting io.github.yizhixiaoyangyang.screentime/io.github.yizhixiaoyangyang.screentime.LauncherAlias 1 1`
+  3. adb 兜底：`am start -n io.github.yizhixiaoyangyang.screentime/.MainActivity`，或直接把组件改回启用：`pm enable io.github.yizhixiaoyangyang.screentime/io.github.yizhixiaoyangyang.screentime.LauncherAlias`（`pm enable PACKAGE_OR_COMPONENT`）
 - 原理：桌面入口挂在 `LauncherAlias`（activity-alias）上，开关改的是这个 alias 的启用状态。状态存在系统的组件设置里，不写 SharedPreferences，所以即使被 adb 改过，回到页面时也会按实际状态自动对齐
 - 从旧版本升上来：桌面上的旧图标会变成新的 alias 图标，如果位置变了重新拖一下；隐藏后重新显示，图标可能回到抽屉而不是原来的桌面位置（HyperOS 桌面的行为）
 
@@ -138,7 +138,7 @@ sh build.sh
 
 当前版本 v4.4（versionCode 20）。
 
-v4.4：加隐藏桌面图标（activity-alias，可随时恢复）；数字抖动不再跨零点回绕、设置页也不再把手上的抖动结果写回配置；重叠时间段按并集计算；周 / 月聚合天桶没有小时分布，按窗口覆盖比例等比例折减（近似）；解锁链路补第二条兜底（`UnlockDataEntityKt.asUnlockUsage`）；配置源一条配置都没读到时 fail-closed，不沿用内存里的旧值。
+v4.4：加隐藏桌面图标（activity-alias，可随时恢复）；数字抖动不再跨零点回绕、设置页也不再把手上的抖动结果写回配置；重叠时间段按并集计算；周 / 月聚合天桶没有小时分布，按窗口覆盖比例等比例折减（近似）；解锁链路补第二条兜底（`UnlockDataEntityKt.asUnlockUsage`）；配置源一条配置都没读到时 fail-closed，不沿用内存里的旧值（全新安装第一次打开设置页会把当前显示的默认配置写入，此后生效）。
 
 v4.3：通用锚点修复——挂起方法的续体参数改为按真实类型继承判断（R8 混淆后的 `pg.c` 也能识别），补上解锁仓库层 `xa.u#b` 兜底；窗口终点选 23:59 按全天处理；周 / 月视图不再把天序号当小时改写「首次解锁」时间。
 

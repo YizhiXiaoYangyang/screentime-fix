@@ -839,13 +839,20 @@ public class AddActivity extends Activity {
     /** 点时间块选开始/结束；选完立刻刷新这一行和时间轴。 */
     private void pickWindow(final int idx, final boolean isStart) {
         if (idx < 0 || idx >= mAddWins.size()) return;
-        int cur = ((mAddWins.get(idx)[isStart ? 0 : 1] % 1440) + 1440) % 1440;
+        int curRaw = mAddWins.get(idx)[isStart ? 0 : 1];
+        int cur = ((curRaw % 1440) + 1440) % 1440;
+        // 终点 1440 在 TimePicker 里会显示成 00:00；用 23:59 代表当天结束，选 00:00 / 23:59 都按 1440 存
+        if (!isStart && curRaw == 1440) cur = 1439;
+        final int initHour = cur / 60;
+        final int initMinute = cur % 60;
         TimePickerDialog dlg = new TimePickerDialog(this, dlgTheme(),
                 (TimePicker view, int hourOfDay, int minute) -> {
                     if (idx >= mAddWins.size()) return;
-                    mAddWins.get(idx)[isStart ? 0 : 1] = hourOfDay * 60 + minute;
+                    int v = hourOfDay * 60 + minute;
+                    if (!isStart && (v == 0 || v == 1439)) v = 1440;
+                    mAddWins.get(idx)[isStart ? 0 : 1] = v;
                     refreshWindows();
-                }, cur / 60, cur % 60, true);
+                }, initHour, initMinute, true);
         dlg.show();
     }
 

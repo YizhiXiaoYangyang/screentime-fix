@@ -550,6 +550,13 @@ public class MainActivity extends Activity {
     private void load() {
         // 配置存在模块自己的 SharedPreferences 里（首次会自动把 Settings.Global 的老值搬过来）
         Cfg.Snapshot s = Store.load(this);
+        if (!s.configured) {
+            // 全新安装第一件事：把界面当前显示的默认配置真正写入 prefs。
+            // 否则 hook 端 fail-closed（读不到配置不生效），界面却显示「已开启 + 默认时段」，两边对不上；
+            // 用户打开一次设置页后默认配置就与显示一致地生效（也避免只在加成页保存时意外启用默认窗口）。
+            Store.save(this, s.enabled, s.rawWindows, s.hideApps,
+                    s.scope, s.weekdays, s.today, s.cap, s.jitter);
+        }
         mWindows.clear();
         // 必须用未抖动的 rawWindows：s.windows 是抖动后的（hook 端用），拿它填再保存会把当天偏移写回配置、每天叠一层
         mWindows.addAll(s.rawWindows);   // 允许为空：空 = 不隐藏
@@ -963,10 +970,16 @@ public class MainActivity extends Activity {
 
     private void pick(int idx, boolean isStart) {
         int cur = mWindows.get(idx)[isStart ? 0 : 1];
+        // 终点 1440 在系统 TimePicker 里等于 00:00（看起来像零点开头）；显示时用 23:59 代表当天结束
+        int show = cur;
+        if (!isStart && show == 1440) show = 1439;
         TimePickerDialog dlg = new TimePickerDialog(this, (TimePicker view, int hourOfDay, int minute) -> {
-            mWindows.get(idx)[isStart ? 0 : 1] = hourOfDay * 60 + minute;
+            int v = hourOfDay * 60 + minute;
+            // 终点选 00:00 / 23:59 都表示「到当天结束」→ 统一存 1440（否则 0-1440 全天窗会被写成 0-0 变零长）
+            if (!isStart && (v == 0 || v == 1439)) v = 1440;
+            mWindows.get(idx)[isStart ? 0 : 1] = v;
             rebuildList();
-        }, (cur / 60) % 24, cur % 60, true);
+        }, (show / 60) % 24, show % 60, true);
         dlg.show();
         try {
             if (dlg.getWindow() != null) {
