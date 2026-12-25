@@ -1295,9 +1295,15 @@ public class HookEntry implements IXposedHookLoadPackage {
             long detailAfter = 0;
             for (Object v : newDetail) detailAfter += asLong(v);
             long detailCut = Math.max(0L, detailBefore - detailAfter);
-            // 回归守卫（qc）：隐藏 App 的 detail 缺失/全 0/长度不匹配时 sub 没建起来，detailCut 里不含它的量，
-            // 要用 appGone 兜底补扣；另 App 级裁了（removed>0）而设备 detail 没动时也按 removed 兜底。
-            long extraCut = Math.max(0L, appGone - detailDeduct);
+            // 回归守卫：隐藏 App 的 detail 缺失/全 0/长度不匹配时 sub 建不起来，detail 里完全没有它的量，
+            // 这时才用 appGone 兜底补扣；sub 建起来了就只认 detailCut（trim + sub 都已在里面），
+            // 不能拿 appGone 再扣一次——否则被窗口先裁掉的隐藏 App 会被扣两遍（总时长与柱状图对不上）。
+            long extraCut = 0;
+            if (appGone > 0) {
+                long hiddenInDetail = 0;
+                if (sub != null) for (long x : sub) hiddenInDetail += x;
+                if (hiddenInDetail <= 0) extraCut = appGone;
+            }
             if (detailCut == 0 && removed > 0) extraCut = Math.max(extraCut, removed);
             newTotal = Math.max(0L, total - detailCut - extraCut);
         } else {
