@@ -1,5 +1,7 @@
 # v4.0「我在玩手机啊」实现契约（并行开发的唯一真相源）
 
+> 历史文档：写于 v4.0（2026-11-02），当时包名还是 `com.eta.lab.screentime`，下文路径里的 `src/com/eta/lab/screentime/` 现在对应 `src/io/github/yizhixiaoyangyang/screentime/`。
+
 反向功能：让「设置 → 屏幕使用时长」显示得**比真实更多**：总量可加、单个 App 可加、解锁次数可加。
 与现有「藏」共存，顺序固定：**先裁（窗口 + 每日上限）→ 再注入加成**。
 
