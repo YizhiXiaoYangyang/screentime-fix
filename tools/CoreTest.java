@@ -131,6 +131,89 @@ public class CoreTest {
         eq("jitter multi size", 2, multi.size());
         eqTrue("jitter multi not degenerate", multi.get(0)[0] != multi.get(0)[1]);
 
+        // ---------- v4.4：抖动边界（全天 / 零长 / 短窗 / 不跨回 0 点）----------
+        {
+            List<int[]> full = Cfg.parse("0-1439");          // → 0-1440 全天
+            int keptFull = 0;
+            for (int d = 1; d <= 31; d++) {
+                List<int[]> jf = Cfg.jitterWindows(full, 5, cal(2026, 11, d));
+                if (jf.get(0)[0] == 0 && jf.get(0)[1] == 1440) keptFull++;
+            }
+            eq("jitter full-day stays full 31/31", 31, keptFull);
+            for (int d = 1; d <= 31; d++) {
+                Cfg.Snapshot jf = Cfg.fromSource(new Cfg.Reader() {
+                    public String get(String k) { return Cfg.KEY_WINDOWS.equals(k) ? "0-1439" : Cfg.KEY_JITTER.equals(k) ? "3" : null; }
+                }, cal(2026, 11, d));
+                eq("snap jitter full-day cover day " + d, 1440L, Cfg.coveredMinutesPerDay(jf.windows));
+            }
+            List<int[]> zero = Cfg.parse("600-600");
+            for (int d = 1; d <= 5; d++) {
+                eq("jitter zero-len stays zero", 0, Cfg.coveredMinutesPerDay(Cfg.jitterWindows(zero, 5, cal(2026, 0, d))));
+            }
+            List<int[]> shortW = Cfg.parse("600-601");
+            for (int d = 1; d <= 5; d++) {
+                long cov = Cfg.coveredMinutesPerDay(Cfg.jitterWindows(shortW, 5, cal(2026, 0, d)));
+                eqTrue("jitter 1min stays near 1min day " + d, cov >= 1 && cov <= 11);
+            }
+            // 终点 23:59（归一 1440）抖动不会回绕到 0 点附近
+            List<int[]> endAtDay = new ArrayList<>();
+            endAtDay.add(new int[]{30, 1440});
+            for (int d = 1; d <= 31; d++) {
+                int[] w = Cfg.jitterWindows(endAtDay, 5, cal(2026, 11, d)).get(0);
+                eqTrue("jitter end-at-1440 valid day " + d, w[0] < w[1] && w[1] >= 1435 && w[1] <= 1440);
+            }
+            // 跨零点窗口抖动后仍是跨零点
+            for (int d = 1; d <= 31; d++) {
+                int[] w = Cfg.jitterWindows(Cfg.parse("1380-420"), 5, cal(2026, 11, d)).get(0);
+                eqTrue("jitter wrap stays wrap day " + d, w[0] > w[1]);
+            }
+        }
+
+        // ---------- v4.4：coveredMinutes 并集 ----------
+        {
+            eq("union partial 40", 40, Cfg.coveredMinutes(w(10, 40, 20, 50), 0, 60));
+            eq("union dup 45", 45, Cfg.coveredMinutes(w(10, 50, 15, 55), 0, 60));
+            eq("union wrap", 60, Cfg.coveredMinutes(w(23 * 60, 1 * 60), 0, 60));
+            long total = 0;
+            for (int h = 0; h < 24; h++) total += Cfg.coveredMinutes(w(10, 40, 20, 50), h * 60L, (h + 1) * 60L);
+            eq("union sum == coveredMinutesPerDay", Cfg.coveredMinutesPerDay(w(10, 40, 20, 50)), total);
+        }
+
+        // ---------- v4.4：windowMinutes / null 安全 / 配置项 ----------
+        {
+            eq("windowMinutes zero", 0, Cfg.windowMinutes(new int[]{600, 600}));
+            eq("windowMinutes null", 0, Cfg.windowMinutes(null));
+            eq("windowMinutes full", 1440, Cfg.windowMinutes(new int[]{0, 1440}));
+            eq("coveredMinutes null list", 0, Cfg.coveredMinutes(null, 0, 60));
+            eq("coveredMinutesPerDay null elem", 0, Cfg.coveredMinutesPerDay(null));
+            eqTrue("joinApps null", "".equals(Cfg.joinApps(null)));
+            eq("parse 1500-1439 zero", 0, Cfg.coveredMinutes(Cfg.parse("1500-1439"), 0, 60));
+            eq("overlap negative", 0, Cfg.overlapMinutes(-11, -31, 1320, 1380));
+        }
+        {
+            java.util.Map<String, String> none = new java.util.HashMap<>();
+            eqFalse("snapshot unconfigured", Cfg.fromSource(none::get, sat).configured);
+            java.util.Map<String, String> onlyEnabled = new java.util.HashMap<>();
+            onlyEnabled.put(Cfg.KEY_ENABLED, "1");
+            eqTrue("snapshot configured by enabled", Cfg.fromSource(onlyEnabled::get, sat).configured);
+            java.util.Map<String, String> addOnly = new java.util.HashMap<>();
+            addOnly.put(Cfg.KEY_ADD_TOTAL, "30");
+            Cfg.Snapshot as = Cfg.fromSource(addOnly::get, sat);
+            eqTrue("hasWork covers add", as.hasWork());
+            eqTrue("hasAdd covers add", as.hasAdd());
+            java.util.Map<String, String> raw = new java.util.HashMap<>();
+            raw.put(Cfg.KEY_WINDOWS, "30-420");
+            raw.put(Cfg.KEY_JITTER, "5");
+            Cfg.Snapshot rs = Cfg.fromSource(raw::get, sat);
+            eqTrue("rawWindows unjittered", "30-420".equals(Cfg.join(rs.rawWindows)));
+            java.util.Map<String, String> cw = new java.util.HashMap<>();
+            cw.put(Cfg.KEY_SCOPE, "custom");
+            cw.put(Cfg.KEY_WEEKDAYS, "");
+            Cfg.Snapshot cs = Cfg.fromSource(cw::get, sat);
+            eqTrue("custom empty weekdays stays empty", "".equals(cs.weekdays));
+            eqFalse("custom empty weekdays never applies", Cfg.shouldApply(cs.scope, cs.weekdays, cs.today, sat));
+        }
+
         // ---------- 每日总时长上限 capBuckets ----------
         long[] b = {600_000L, 300_000L, 120_000L};
         long[] c1 = Cfg.capBuckets(b, 900_000L);
@@ -602,10 +685,9 @@ public class CoreTest {
         // 并集：两段加起来满一小时就算
         eq("fh union hour0", 1, Cfg.fullyCoveredHours(w(0, 30, 20, 60)));
         eq("fh union 59min", 0, Cfg.fullyCoveredHours(w(0, 30, 31, 60)));
-        // 同一小时内两段重叠：按 coveredMinutes 的真实行为算（先求和再封顶），
-        // 因为 trimDetail 就是拿这个值把那一个小时清成 0 的 —— 加成要避开的正是那种小时
-        eq("fh overlapping in hour", 1, Cfg.fullyCoveredHours(w(10, 40, 20, 50)));
-        eq("fh overlapping wrap", 17, Cfg.fullyCoveredHours(w(1259, 834, 1232, 808)));
+        // 同一小时内两段重叠：按逐分钟并集算（v4.4 起 coveredMinutes 改为真并集）
+        eq("fh overlapping in hour", 0, Cfg.fullyCoveredHours(w(10, 40, 20, 50)));
+        eq("fh overlapping wrap", 16, Cfg.fullyCoveredHours(w(1259, 834, 1232, 808)));
         // 一小时内的窗口互不重叠时，与 coveredMinutes >= 60 的口径一致（R3 的原式）
         eq("fh disjoint == covered", Cfg.fullyCoveredHours(w(480, 720, 780, 900)), 6);
         // 坏元素：挑掉后照算

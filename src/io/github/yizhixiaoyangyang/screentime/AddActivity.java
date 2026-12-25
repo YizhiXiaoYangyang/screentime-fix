@@ -3,6 +3,7 @@ package io.github.yizhixiaoyangyang.screentime;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.TimePickerDialog;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -79,21 +80,42 @@ public class AddActivity extends Activity {
     private LinearLayout mWindowsRows;
     private TextView mWindowsHint;
     private TextView mWindowsConflict;
+    /** 建界面时的深浅色模式；onConfigurationChanged 发现它变了才重建（Ui 的颜色是建页面时算的固定值）。 */
+    private boolean mBuiltNight;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
         applyInsets();
-        load();
+        if (savedInstanceState != null) {
+            // 进程被回收后重建：恢复手上的编辑，别再读 Store 把改动盖掉
+            restoreState(savedInstanceState);
+        } else {
+            load();
+        }
         refreshAll();
         playIntro();
+    }
+
+    /**
+     * configChanges 里带 uiMode，深色/浅色切换不会重建 Activity；但 Ui 的配色是建界面时定死的固定值
+     * （背景、卡片色不动、动态取的文字色却会变），所以只在夜间模式真的变了时重建一次；
+     * 重建会先走 onSaveInstanceState，未保存的编辑靠 restoreState 原样放回来。
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (Ui.night(this) != mBuiltNight) {
+            recreate();
+        }
     }
 
     // ==================== 构建界面 ====================
 
     private void buildUi() {
         final boolean night = Ui.night(this);
+        mBuiltNight = night;
 
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackground(new GradientDrawable(
@@ -556,10 +578,76 @@ public class AddActivity extends Activity {
         mHideApps.clear();
         if (s.hideApps != null) mHideApps.addAll(s.hideApps);
         mHideWins.clear();
-        if (s.windows != null) mHideWins.addAll(s.windows);
+        // rawWindows：冲突提示要看用户设的原始窗口，不看当天抖动后的结果
+        if (s.rawWindows != null) mHideWins.addAll(s.rawWindows);
 
         mTotalInput.setText(String.valueOf(mAddTotal));
         mUnlockInput.setText(String.valueOf(mAddUnlock));
+    }
+
+    // ==================== 进程重建恢复 ====================
+
+    private static final String ST_TOTAL = "a_total";
+    private static final String ST_UNLOCK = "a_unlock";
+    private static final String ST_APPS = "a_apps";
+    private static final String ST_CARRIER = "a_carrier";
+    private static final String ST_SPREAD = "a_spread";
+    private static final String ST_WINS = "a_wins";
+    private static final String ST_HIDE_APPS = "a_hide_apps";
+    private static final String ST_HIDE_WINS = "a_hide_wins";
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(ST_TOTAL, mAddTotal);
+        outState.putInt(ST_UNLOCK, mAddUnlock);
+        outState.putSerializable(ST_APPS, new LinkedHashMap<>(mAddApps));
+        outState.putString(ST_CARRIER, mCarrier);
+        outState.putString(ST_SPREAD, mSpread);
+        outState.putSerializable(ST_WINS, new ArrayList<>(mAddWins));
+        outState.putStringArrayList(ST_HIDE_APPS, new ArrayList<>(mHideApps));
+        outState.putSerializable(ST_HIDE_WINS, new ArrayList<>(mHideWins));
+    }
+
+    /** 进程被回收后回来：把未保存的编辑原样放回控件，不读 Store。 */
+    private void restoreState(Bundle b) {
+        mAddTotal = clamp(b.getInt(ST_TOTAL, 0), 0, 1440);
+        mAddUnlock = clamp(b.getInt(ST_UNLOCK, 0), 0, 480);
+        String carrier = b.getString(ST_CARRIER, "");
+        mCarrier = carrier == null ? "" : carrier.trim();
+        mSpread = normSpread(b.getString(ST_SPREAD, Cfg.SPREAD_CARRIER));
+
+        mAddApps.clear();
+        Object apps = b.getSerializable(ST_APPS);
+        if (apps instanceof Map) {
+            for (Map.Entry<?, ?> en : ((Map<?, ?>) apps).entrySet()) {
+                if (!(en.getKey() instanceof String)) continue;
+                Object v = en.getValue();
+                int mins = v instanceof Integer ? (Integer) v : 0;
+                if (mins > 0) mAddApps.put((String) en.getKey(), mins);
+            }
+        }
+
+        mAddWins.clear();
+        copyWindows(b.getSerializable(ST_WINS), mAddWins);
+        mHideApps.clear();
+        ArrayList<String> ha = b.getStringArrayList(ST_HIDE_APPS);
+        if (ha != null) mHideApps.addAll(ha);
+        mHideWins.clear();
+        copyWindows(b.getSerializable(ST_HIDE_WINS), mHideWins);
+
+        mTotalInput.setText(String.valueOf(mAddTotal));
+        mUnlockInput.setText(String.valueOf(mAddUnlock));
+    }
+
+    /** Bundle 里存的 ArrayList<int[]> 拷回目标列表（逐项校验长度）。 */
+    private static void copyWindows(Object saved, List<int[]> into) {
+        if (!(saved instanceof List)) return;
+        for (Object o : (List<?>) saved) {
+            if (!(o instanceof int[]) || ((int[]) o).length < 2) continue;
+            int[] a = (int[]) o;
+            into.add(new int[]{a[0], a[1]});
+        }
     }
 
     // ==================== 刷新各块 ====================
@@ -1066,6 +1154,13 @@ public class AddActivity extends Activity {
     // ==================== 保存 ====================
 
     private void save() {
+        // 起==止的时段不会加成任何时间（Cfg.windowMinutes 对零长返回 0），跟首页隐藏时段的校验一致，直接拒绝
+        for (int[] w : mAddWins) {
+            if (w != null && w.length >= 2 && w[0] == w[1]) {
+                toast("有一段加成时段起止时间相同，不会加成任何时间");
+                return;
+            }
+        }
         String rawTotal = mTotalInput.getText().toString().trim();
         String rawUnlock = mUnlockInput.getText().toString().trim();
         int total;
@@ -1120,9 +1215,10 @@ public class AddActivity extends Activity {
         }
     }
 
-    /** 第几分钟 → 「08:00」；界面上只出现这种写法，不出现分钟数。 */
+    /** 第几分钟 → 「08:00」；界面上只出现这种写法，不出现分钟数。终点 1440 显示 24:00 不绕回 00:00。 */
     private static String hm(int minutes) {
         int m = ((minutes % 1440) + 1440) % 1440;
+        if (minutes != 0 && m == 0) return "24:00";
         return String.format(Locale.US, "%02d:%02d", m / 60, m % 60);
     }
 

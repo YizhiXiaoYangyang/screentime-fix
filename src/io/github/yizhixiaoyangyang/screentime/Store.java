@@ -93,24 +93,40 @@ final class Store {
     }
 
     /**
-     * Settings.Global 里的老键（v3.0 及以前存的位置），全部转成字符串。
+     * Settings.Global 里的老键（v3.0 及以前存的位置），只收集真的存在的那几项。
      * 读 Settings.Global 不需要权限；窗口统一折成 stfix_windows 一个字符串。
      */
+    static boolean hasGlobal(ContentResolver cr, String key) {
+        try {
+            return Settings.Global.getString(cr, key) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     static Map<String, String> readLegacy(Context c) {
         Map<String, String> m = new LinkedHashMap<>();
         try {
             ContentResolver cr = c.getContentResolver();
-            m.put(Cfg.KEY_ENABLED, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_ENABLED, 1)));
-            m.put(Cfg.KEY_WINDOWS, Cfg.windowsFromLegacy(
-                    Settings.Global.getString(cr, Cfg.KEY_WINDOWS),
-                    Settings.Global.getInt(cr, Cfg.KEY_START_OLD, 30),
-                    Settings.Global.getInt(cr, Cfg.KEY_END_OLD, 420)));
-            m.put(Cfg.KEY_HIDE_APPS, Settings.Global.getString(cr, Cfg.KEY_HIDE_APPS));
-            m.put(Cfg.KEY_SCOPE, Settings.Global.getString(cr, Cfg.KEY_SCOPE));
-            m.put(Cfg.KEY_WEEKDAYS, Settings.Global.getString(cr, Cfg.KEY_WEEKDAYS));
-            m.put(Cfg.KEY_TODAY, Settings.Global.getString(cr, Cfg.KEY_TODAY));
-            m.put(Cfg.KEY_CAP, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_CAP, 0)));
-            m.put(Cfg.KEY_JITTER, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_JITTER, 0)));
+            if (hasGlobal(cr, Cfg.KEY_ENABLED)) {
+                m.put(Cfg.KEY_ENABLED, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_ENABLED, 1)));
+            }
+            if (hasGlobal(cr, Cfg.KEY_WINDOWS) || hasGlobal(cr, Cfg.KEY_START_OLD) || hasGlobal(cr, Cfg.KEY_END_OLD)) {
+                m.put(Cfg.KEY_WINDOWS, Cfg.windowsFromLegacy(
+                        Settings.Global.getString(cr, Cfg.KEY_WINDOWS),
+                        Settings.Global.getInt(cr, Cfg.KEY_START_OLD, 30),
+                        Settings.Global.getInt(cr, Cfg.KEY_END_OLD, 420)));
+            }
+            if (hasGlobal(cr, Cfg.KEY_HIDE_APPS)) m.put(Cfg.KEY_HIDE_APPS, Settings.Global.getString(cr, Cfg.KEY_HIDE_APPS));
+            if (hasGlobal(cr, Cfg.KEY_SCOPE)) m.put(Cfg.KEY_SCOPE, Settings.Global.getString(cr, Cfg.KEY_SCOPE));
+            if (hasGlobal(cr, Cfg.KEY_WEEKDAYS)) m.put(Cfg.KEY_WEEKDAYS, Settings.Global.getString(cr, Cfg.KEY_WEEKDAYS));
+            if (hasGlobal(cr, Cfg.KEY_TODAY)) m.put(Cfg.KEY_TODAY, Settings.Global.getString(cr, Cfg.KEY_TODAY));
+            if (hasGlobal(cr, Cfg.KEY_CAP)) {
+                m.put(Cfg.KEY_CAP, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_CAP, 0)));
+            }
+            if (hasGlobal(cr, Cfg.KEY_JITTER)) {
+                m.put(Cfg.KEY_JITTER, String.valueOf(Settings.Global.getInt(cr, Cfg.KEY_JITTER, 0)));
+            }
         } catch (Throwable ignored) {
         }
         return m;

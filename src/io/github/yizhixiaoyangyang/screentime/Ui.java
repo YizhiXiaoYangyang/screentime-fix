@@ -29,9 +29,6 @@ import java.util.List;
  */
 final class Ui {
 
-    static final int ACCENT_FALLBACK = 0xFF0A6CFF;
-    private static int sAccent = 0;
-
     private Ui() {
     }
 

@@ -69,6 +69,14 @@ public class HookEntry implements IXposedHookLoadPackage {
             "com.xiaomi.misettings.features.screentime.data.model.AppUsage";
     private static final String CLS_CAT =
             "com.xiaomi.misettings.features.screentime.data.model.CategoryUsage";
+    /** A5：16.4 新增的查询参数模型（ScreenTimeCommonQuery），作为通用扫描锚点类型 */
+    private static final String CLS_QUERY =
+            "com.xiaomi.misettings.features.screentime.data.model.ScreenTimeCommonQuery";
+    /** A4：解锁链底层转换类（Kotlin 顶层文件类）的候选类名：16.4 在 data.local.entity，兼容旧包名 */
+    private static final String CLS_UNLOCK_ENTITY_KT_LOCAL =
+            "com.xiaomi.misettings.features.screentime.data.local.entity.UnlockDataEntityKt";
+    private static final String CLS_UNLOCK_ENTITY_KT_MODEL =
+            "com.xiaomi.misettings.features.screentime.data.model.UnlockDataEntityKt";
     /** 分类字段的「未定义」口径（探针实测：categoryId 是资源名，categoryType 是纯类型名） */
     private static final String CAT_UNDEFINED_ID = "usagestats_app_category_miui_undefined";
     private static final String CAT_UNDEFINED_TYPE = "undefined";
@@ -90,6 +98,11 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile int sUnlockLog;
     private static volatile int sCfgLog;
     private static volatile int sAddLog;
+    /** A6：异常日志限流（每条查询都可能触发，最多各打 10 条，带序号方便排查） */
+    private static volatile int sTransformLog;
+    private static volatile int sElementSkipLog;
+    private static volatile int sAddSkipLog;
+    private static final int MAX_ERR_LOGS = 10;
 
     // ---- 加成的限流日志（v4.1：撞「藏」不许无声无息，也不许刷屏）----
     private static final Object LOG_LOCK = new Object();
@@ -139,6 +152,11 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile Class<?> sCatCls;
     private static volatile boolean sClassLoadWatched;
     private static volatile boolean sScanScheduled;
+    /** A5：通用扫描最多跑一轮（classload 早触发与延迟兜底共用，CAS 防重） */
+    private static final java.util.concurrent.atomic.AtomicBoolean sScanStarted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** A5：扫描命中上限（防坏包/大量候选把一堆无关方法挂上） */
+    private static final int MAX_HITS = 300;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lp) {
@@ -152,6 +170,8 @@ public class HookEntry implements IXposedHookLoadPackage {
                         protected void afterHookedMethod(MethodHookParam param) {
                             Object c = param.args[0];
                             if (c instanceof Context) sCtx = (Context) c;
+                            // A5：上下文晚到也要能触发早扫描（模型类可能已经加载完了）
+                            maybeTriggerScan();
                         }
                     });
         } catch (Throwable t) {
@@ -162,6 +182,8 @@ public class HookEntry implements IXposedHookLoadPackage {
         hookQuery(lp.classLoader, "id.c", "x");
         /* 解锁仓库层：id.c#x 内部调它；就算 id.c#x 以后改名，解锁也能在这里被裁（QueryHook 嵌套保护防双裁） */
         hookQuery(lp.classLoader, "xa.u", "b");
+        // A4：解锁第二条链兜底——直接挂模型 Kt 转换类里返回 UnlockUsage 的静态方法（asUnlockUsage 等）
+        hookUnlockKt(lp.classLoader);
 
         // 通用锚点：快路径之外再装一套「按结构特征找查询入口」，旧名失效也能自动接上
         sClassLoader = lp.classLoader;
@@ -205,14 +227,68 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + "ANCHOR_LOST " + className + " " + t);
             return;
         }
+        java.util.Set<XC_MethodHook.Unhook> unhooks;
         try {
-            XposedBridge.hookAllMethods(cls, methodName, new QueryHook());
+            unhooks = XposedBridge.hookAllMethods(cls, methodName, new QueryHook());
         } catch (Throwable t) {
             XposedBridge.log(TAG + "ANCHOR_LOST " + className + "#" + methodName + " " + t);
             return;
         }
-        HOOKED_METHODS.add(className + "#" + methodName);
+        // A5：hookAllMethods 一个方法都没挂上（返回空集合）时不登记 hooked、不打「hooked」日志
+        if (unhooks == null || unhooks.isEmpty()) {
+            XposedBridge.log(TAG + "ANCHOR_LOST " + className + "#" + methodName + " (no method)");
+            return;
+        }
+        markHooked(cls, methodName);   // key 带 descriptor（类#方法+完整方法描述符），跟通用扫描共用去重
         XposedBridge.log(TAG + "hooked " + className + "#" + methodName);
+    }
+
+    /** 把 cls 里所有叫 methodName 的方法按「带 descriptor 的 key」登记进 HOOKED_METHODS。 */
+    private static void markHooked(Class<?> cls, String methodName) {
+        try {
+            for (Method m : cls.getDeclaredMethods()) {
+                if (m.getName().equals(methodName)) {
+                    HOOKED_METHODS.add(methodKey(cls.getName(), m));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** A5：HOOKED_METHODS 的 key 现在含方法描述符（参数+返回），不同重载不会互相顶掉。 */
+    private static String methodKey(String className, Method m) {
+        return className + "#" + m.getName() + methodDescriptor(m);
+    }
+
+    private static String methodDescriptor(Method m) {
+        StringBuilder sb = new StringBuilder("(");
+        try {
+            for (Class<?> p : m.getParameterTypes()) sb.append(descriptorOf(p));
+        } catch (Throwable ignored) {
+        }
+        sb.append(')').append(descriptorOf(m.getReturnType()));
+        return sb.toString();
+    }
+
+    /**
+     * A4：解锁第二条链兜底——id.c#w → xa.s → xa.r → xa.u#a → UnlockDataEntityKt.asUnlockUsage。
+     * 直接挂模型 Kt 转换类里返回 UnlockUsage 的静态方法，结果照样交给 QueryHook（嵌套保护防双裁）。
+     * 16.4 在 data.local.entity，旧包名 data.model 一并尝试；类不存在就跳过（通用扫描兜底）。
+     */
+    private static void hookUnlockKt(ClassLoader cl) {
+        String[] names = {CLS_UNLOCK_ENTITY_KT_LOCAL, CLS_UNLOCK_ENTITY_KT_MODEL};
+        for (String n : names) {
+            try {
+                Class<?> c = XposedHelpers.findClass(n, cl);
+                for (Method m : c.getDeclaredMethods()) {
+                    if (!Modifier.isStatic(m.getModifiers())) continue;
+                    if (!isGenericCandidate(m)) continue;      // 只挑返回 UnlockUsage（或列表/续体）的静态转换方法
+                    hookGeneric(c, m);
+                }
+            } catch (Throwable ignored) {
+                // 该类不在这个版本 / 已被内联或改名：交给通用扫描
+            }
+        }
     }
 
     // ------------------------------------------------------------ 通用锚点
@@ -252,9 +328,19 @@ public class HookEntry implements IXposedHookLoadPackage {
                     if (!skip) handleQueryResult(param);
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "transform error: " + t);
+                // A6：transform error 限流（每条查询都可能触发，最多 10 条日志），通知仍走 postAlert 自身节流
+                logTransformError(t);
                 postAlert("transform: " + t);
             }
+        }
+    }
+
+    /** A6：transform error 限流日志（最多 10 条带序号；超出后静默，通知仍走 postAlert 30 分钟节流）。 */
+    private static void logTransformError(Throwable t) {
+        synchronized (LOG_LOCK) {
+            if (sTransformLog >= MAX_ERR_LOGS) return;
+            sTransformLog++;
+            XposedBridge.log(TAG + "transform error (" + sTransformLog + "/" + MAX_ERR_LOGS + "): " + t);
         }
     }
 
@@ -265,7 +351,9 @@ public class HookEntry implements IXposedHookLoadPackage {
         boolean isList = r instanceof List;
         boolean isUnlock = isUnlockUsage(r);
         boolean isDev = !isList && isDeviceUsage(r);
-        if (isList && !isDeviceList((List<?>) r)) return false;
+        // A4：列表结果除了 List<DeviceAppUsage>，也支持 List<UnlockUsage>（解锁第二条链 / 通用锚点可能返回列表）
+        boolean unlockList = isList && isUnlockList((List<?>) r);
+        if (isList && !unlockList && !isDeviceList((List<?>) r)) return false;
         if (!isList && !isUnlock && !isDev) return false;
         if (isList && ((List<?>) r).isEmpty()) return false;
 
@@ -280,12 +368,21 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
 
         Object out;
-        if (isList) out = trimUsageList((List<?>) r);
+        if (isList) out = unlockList ? trimUnlockList((List<?>) r) : trimUsageList((List<?>) r);
         else if (isUnlock) out = trimUnlockUsage(r);
         else out = trimDeviceAppUsage(r);
         if (out != r) {
             param.setResult(out);
             return true;
+        }
+        return false;
+    }
+
+    /** 列表第一个非空元素是 UnlockUsage → 当作解锁列表处理。 */
+    private static boolean isUnlockList(List<?> list) {
+        if (list == null || list.isEmpty()) return false;
+        for (Object o : list) {
+            if (o != null) return isUnlockUsage(o);
         }
         return false;
     }
@@ -345,10 +442,37 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     private static void onClassLoaded(Class<?> c) {
         String n = c.getName();
-        if (sDeviceCls == null && n.endsWith(".DeviceAppUsage")) sDeviceCls = c;
-        if (sUnlockCls == null && n.endsWith(".UnlockUsage")) sUnlockCls = c;
-        if (sAppCls == null && n.endsWith(".AppUsage")) sAppCls = c;
-        if (sCatCls == null && n.endsWith(".CategoryUsage")) sCatCls = c;
+        boolean changed = false;
+        if (sDeviceCls == null && n.endsWith(".DeviceAppUsage")) { sDeviceCls = c; changed = true; }
+        if (sUnlockCls == null && n.endsWith(".UnlockUsage")) { sUnlockCls = c; changed = true; }
+        if (sAppCls == null && n.endsWith(".AppUsage")) { sAppCls = c; changed = true; }
+        if (sCatCls == null && n.endsWith(".CategoryUsage")) { sCatCls = c; changed = true; }
+        // A5：模型类一露头就立刻触发通用扫描（不用等 1.5s 延迟路径；延迟路径仍保留作兜底）
+        if (changed) maybeTriggerScan();
+    }
+
+    /**
+     * A5：模型类集齐（DeviceAppUsage + UnlockUsage 已见）且 Context 已到 → 立即启动通用扫描。
+     * 用 CAS 保证早触发与延迟兜底只跑其中一条。
+     */
+    private static void maybeTriggerScan() {
+        if (sScanStarted.get()) return;
+        if (sClassLoader == null) return;
+        if (sDeviceCls == null || sUnlockCls == null) return;
+        if (sCtx == null) return;       // 等 Application.attach 到了再触发
+        if (!sScanStarted.compareAndSet(false, true)) return;
+        try {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    scanWithRetry(sClassLoader);
+                }
+            }, "eta-anchor-scan-early");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ANCHOR_GENERIC early scan failed to start: " + t);
+        }
     }
 
     private static void scheduleGenericScan(final ClassLoader cl) {
@@ -362,13 +486,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                         Thread.sleep(1500);
                     } catch (Throwable ignored) {
                     }
-                    for (int i = 0; i < 25 && sCtx == null; i++) {
-                        try {
-                            Thread.sleep(200);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    runGenericScan(cl);
+                    // A5：早触发已经认领扫描就直接退出（CAS 防重），否则由这里兜底跑一轮
+                    if (!sScanStarted.compareAndSet(false, true)) return;
+                    scanWithRetry(cl);
                 }
             }, "eta-anchor-scan");
             t.setDaemon(true);
@@ -378,36 +498,105 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void runGenericScan(ClassLoader cl) {
+    /**
+     * A5：跑通用扫描，0 命中/上下文未到最多再延迟重试 2 次（有上限，不无限重试）。
+     * 每次开始先等 sCtx（最多 5 秒），最后 0 命中时发通知 + 日志带版本/模型信息。
+     */
+    private static void scanWithRetry(ClassLoader cl) {
+        int hooked = 0;
+        for (int attempt = 0; attempt <= 2; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(1500);
+                } catch (Throwable ignored) {
+                }
+            }
+            for (int i = 0; i < 25 && sCtx == null; i++) {
+                try {
+                    Thread.sleep(200);
+                } catch (Throwable ignored) {
+                }
+            }
+            hooked = runGenericScan(cl);
+            if (hooked > 0) break;
+        }
+        if (hooked <= 0) {
+            // A5：0 命中不再静默——日志带版本/模型信息，并发一条系统提醒
+            XposedBridge.log(TAG + "ANCHOR_GENERIC 0 命中 version=" + versionInfo()
+                    + " device=" + clsName(sDeviceCls) + " unlock=" + clsName(sUnlockCls)
+                    + " app=" + clsName(sAppCls) + " cat=" + clsName(sCatCls)
+                    + " ctx=" + (sCtx != null));
+            postAlert("通用锚点 0 命中（" + Build.DISPLAY + "）");
+        }
+    }
+
+    private static String clsName(Class<?> c) {
+        return c == null ? "-" : c.getName();
+    }
+
+    /** 版本信息：Android 版本 + 设置 APK 版本（排查报障用）。 */
+    private static String versionInfo() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append("android=").append(Build.VERSION.RELEASE);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Context ctx = sCtx;
+            if (ctx != null) {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageInfo(ctx.getPackageName(), 0);
+                sb.append(" ver=").append(pi.versionName);
+                try {
+                    sb.append("(").append(pi.getLongVersionCode()).append(")");
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return sb.toString();
+    }
+
+    private static int runGenericScan(ClassLoader cl) {
         try {
             resolveModels(cl);
             if (sDeviceCls == null && sUnlockCls == null) {
                 XposedBridge.log(TAG + "ANCHOR_GENERIC models missing; keep old anchors only");
-                return;
+                return 0;
             }
             String[] apks = apkPaths();
             if (apks.length == 0) {
                 XposedBridge.log(TAG + "ANCHOR_GENERIC no apk path; skip");
-                return;
+                return 0;
             }
             String[] descs = modelDescriptors();
             List<DexAnchors.Hit> hits = DexAnchors.scan(apks, descs);
             int hooked = 0;
-            for (DexAnchors.Hit h : hits) {
-                hooked += inspectHit(h, cl);
+            // A5：命中数封顶，防坏包/大量候选挂一堆无关方法
+            int limit = Math.min(hits.size(), MAX_HITS);
+            if (hits.size() > limit) {
+                XposedBridge.log(TAG + "ANCHOR_GENERIC hits=" + hits.size()
+                        + " 超过上限，只处理前 " + limit + " 条");
+            }
+            for (int i = 0; i < limit; i++) {
+                hooked += inspectHit(hits.get(i), cl);
             }
             XposedBridge.log(TAG + "ANCHOR_GENERIC scan hits=" + hits.size()
                     + " hooked=" + hooked
-                    + " device=" + (sDeviceCls == null ? "-" : sDeviceCls.getName())
-                    + " unlock=" + (sUnlockCls == null ? "-" : sUnlockCls.getName()));
+                    + " device=" + clsName(sDeviceCls) + " unlock=" + clsName(sUnlockCls));
+            return hooked;
         } catch (Throwable t) {
             XposedBridge.log(TAG + "ANCHOR_GENERIC scan failed: " + t);
+            return 0;
         }
     }
 
     private static int inspectHit(DexAnchors.Hit hit, ClassLoader cl) {
         int n = 0;
         try {
+            if (hit == null || hit.className == null || hit.className.isEmpty()) return 0;
+            // A5：先按类名字符串过滤，再 Class.forName —— 省掉大量无谓的类加载
+            if (skipClassName(hit.className)) return 0;
             Class<?> c = Class.forName(hit.className, false, cl);
             if (isSkippedClass(c)) return 0;
             for (Method m : c.getDeclaredMethods()) {
@@ -421,8 +610,24 @@ public class HookEntry implements IXposedHookLoadPackage {
         return n;
     }
 
+    /** A5/字符串版类过滤：不加载类就能掐掉明显不可能的命中（与 isSkippedClass 同口径）。 */
+    private static boolean skipClassName(String n) {
+        if (n == null || n.isEmpty()) return true;
+        if (n.startsWith("java.") || n.startsWith("javax.") || n.startsWith("android.")
+                || n.startsWith("androidx.") || n.startsWith("kotlin.")
+                || n.startsWith("kotlinx.") || n.startsWith("de.robv.")
+                || n.startsWith("io.github.") || n.startsWith("dalvik.")
+                || n.startsWith("libcore.") || n.startsWith("org.jetbrains.")) return true;
+        if (n.contains("$")) return true;
+        int dot = n.lastIndexOf('.');
+        String simple = dot >= 0 ? n.substring(dot + 1) : n;
+        if (simple.endsWith("Kt") && !isAllowedKtClass(n)) return true;
+        return isModelClassName(n);
+    }
+
     private static boolean hookGeneric(Class<?> c, Method m) {
-        String key = c.getName() + "#" + m.getName();
+        // A5：key 带 descriptor（类名#方法名+参数+返回），与 hookQuery 的登记一致
+        String key = methodKey(c.getName(), m);
         if (!HOOKED_METHODS.add(key)) return false;
         try {
             XposedBridge.hookMethod(m, new QueryHook());
@@ -506,6 +711,23 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** A4/A5：允许放行的 Kt 顶层文件类（只放解锁链底层转换类，其余 *Kt 仍跳过）。 */
+    private static boolean isAllowedKtClass(String n) {
+        return n != null && n.endsWith(".UnlockDataEntityKt");
+    }
+
+    /** A5：精确判断是不是模型类本身（不再按整个模型包前缀一刀切跳过）。 */
+    private static boolean isModelClassName(String n) {
+        if (n == null) return false;
+        if (CLS_DEVICE.equals(n) || CLS_UNLOCK.equals(n) || CLS_APP.equals(n)
+                || CLS_CAT.equals(n) || CLS_QUERY.equals(n)) return true;
+        Class<?>[] cs = {sDeviceCls, sUnlockCls, sAppCls, sCatCls};
+        for (Class<?> c : cs) {
+            if (c != null && c.getName().equals(n)) return true;
+        }
+        return false;
+    }
+
     private static boolean isSkippedClass(Class<?> c) {
         String n = c.getName();
         if (n.startsWith("java.") || n.startsWith("javax.") || n.startsWith("android.")
@@ -513,16 +735,12 @@ public class HookEntry implements IXposedHookLoadPackage {
                 || n.startsWith("kotlinx.") || n.startsWith("de.robv.")
                 || n.startsWith("io.github.") || n.startsWith("dalvik.")
                 || n.startsWith("libcore.") || n.startsWith("org.jetbrains.")) return true;
+        // A5：不再整包跳过模型包、也不一刀切跳过全部 *Kt——只跳过精确的模型类与无关 Kt，
+        // 避免以后 R8 把模型类挪到短包时把同包里的查询类一起误跳。
+        if (n.contains("$")) return true;
         String simple = c.getSimpleName();
-        if (simple.endsWith("Kt") || n.contains("$")) return true;
-        Class<?> model = sDeviceCls != null ? sDeviceCls : sUnlockCls;
-        if (model != null) {
-            String mn = model.getName();
-            int dot = mn.lastIndexOf('.');
-            if (dot > 0 && n.startsWith(mn.substring(0, dot + 1))) return true;
-        }
-        String pkg = "com.xiaomi.misettings.features.screentime.data.model.";
-        return n.startsWith(pkg);
+        if (simple.endsWith("Kt") && !isAllowedKtClass(n)) return true;
+        return isModelClassName(n);
     }
 
     private static boolean listElementIsDevice(Method m) {
@@ -671,6 +889,12 @@ public class HookEntry implements IXposedHookLoadPackage {
         addModelDescs(out, sUnlockCls, CLS_UNLOCK);
         addModelDescs(out, sAppCls, CLS_APP);
         addModelDescs(out, sCatCls, CLS_CAT);
+        // A5：16.4 的查询参数模型（ScreenTimeCommonQuery）作为锚点类型：
+        // 实测多命中 vd.a#o / ob.g#a / qb.k#b，16.3 多命中 id.c#x
+        out.add("L" + CLS_QUERY.replace('.', '/') + ";");
+        // A4：解锁链底层转换类也作锚点，扫出调用 asUnlockUsage 的上层方法
+        out.add("L" + CLS_UNLOCK_ENTITY_KT_LOCAL.replace('.', '/') + ";");
+        out.add("L" + CLS_UNLOCK_ENTITY_KT_MODEL.replace('.', '/') + ";");
         return out.toArray(new String[out.size()]);
     }
 
@@ -685,7 +909,8 @@ public class HookEntry implements IXposedHookLoadPackage {
     static void loadConfig() {
         Context ctx = sCtx;
         long now = System.currentTimeMillis();
-        if (sLoaded && now - sCfgAt < 3000) return;
+        // 已加载：3 秒节流沿用旧值；未加载也最多每 3 秒重读一次（保持 3s 敏感度，防每条查询都刷 Channel 日志）
+        if ((sLoaded || sCfgAt != 0) && now - sCfgAt < 3000) return;
         sCfgAt = now;
         try {
             java.util.Map<String, String> m = Channel.read(ctx);
@@ -699,6 +924,30 @@ public class HookEntry implements IXposedHookLoadPackage {
                 snap = Cfg.fromSource(Store.readLegacy(ctx)::get, java.util.Calendar.getInstance());
                 via = via + "+legacy";
             }
+            // A1 fail-closed：配置源里一条真正的配置都没有 → 回到未加载并清空内存旧值，
+            // 绝不用默认的 30-420 继续裁（防残留旧配置继续生效；只在状态翻转时打一条日志）
+            if (!snap.configured) {
+                boolean had = sLoaded;
+                sLoaded = false;
+                sEnabled = false;
+                sWindows = Collections.emptyList();
+                sHideApps = Collections.emptyList();
+                sScope = null;
+                sWeekdays = null;
+                sToday = null;
+                sCapMinutes = 0;
+                sAddTotal = 0;
+                sAddApps = Collections.emptyMap();
+                sAddUnlock = 0;
+                sAddWindows = Collections.emptyList();
+                sAddCarrier = "";
+                sAddSpread = Cfg.SPREAD_CARRIER;
+                if (had && sCfgLog < 40) {
+                    sCfgLog++;
+                    XposedBridge.log(TAG + "cfg 未配置 via=" + via + " → 回到未加载（不生效）");
+                }
+                return;
+            }
             // 反向加成：契约里的 6 个新键，缺一个就按「不加」处理（老配置 = 全空）
             int addTotal = Math.max(0, snap.addTotal);
             Map<String, Integer> addApps = snap.addApps == null
@@ -711,8 +960,11 @@ public class HookEntry implements IXposedHookLoadPackage {
             if (!Cfg.SPREAD_WEIGHT.equals(addSpread) && !Cfg.SPREAD_FAKE.equals(addSpread)) {
                 addSpread = Cfg.SPREAD_CARRIER;       // 三选一之外的脏值一律回落
             }
+            // A6：changed 比较补上 scope / weekdays / today（以前漏判，改这三项不触发 cfg 日志）
             boolean changed = !sLoaded || snap.enabled != sEnabled || snap.cap != sCapMinutes
                     || !Cfg.join(snap.windows).equals(Cfg.join(sWindows))
+                    || !eq(snap.scope, sScope) || !eq(snap.weekdays, sWeekdays)
+                    || !eq(snap.today, sToday)
                     || addTotal != sAddTotal || addUnlock != sAddUnlock
                     || !addAppsKey(addApps).equals(addAppsKey(sAddApps))
                     || !addCarrier.equals(sAddCarrier) || !addSpread.equals(sAddSpread)
@@ -745,6 +997,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "cfg error: " + t);   // sCfgAt 已占位，读失败也退避，别每帧刷日志
         }
+    }
+
+    private static boolean eq(String a, String b) {
+        return a == null ? b == null : a.equals(b);
     }
 
     /** hook 出错时发一条系统通知（打在同在的「设置」进程上；任何异常都吞掉，不影响主流程）。 */
@@ -799,7 +1055,11 @@ public class HookEntry implements IXposedHookLoadPackage {
             m.devCtor = cl.getConstructor(long.class, List.class, Map.class, Map.class, long.class);
         } catch (Throwable ignored) {
         }
-        DEVICES.put(cl, m);
+        // A6：关键反射成员齐了才进缓存，半成品不落缓存（防止一次失败被永久记住）
+        if (m.total != null && m.detail != null && m.apps != null && m.cats != null
+                && m.last != null && m.devCtor != null) {
+            DEVICES.put(cl, m);
+        }
         return m;
     }
 
@@ -817,7 +1077,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             m.appCtor = cl.getConstructor(String.class, long.class, String.class, String.class, List.class, long.class);
         } catch (Throwable ignored) {
         }
-        APPS.put(cl, m);
+        if (m.useTime != null && m.detail != null && m.last != null && m.pkg != null
+                && m.catId != null && m.catType != null && m.appCtor != null) {
+            APPS.put(cl, m);
+        }
         return m;
     }
 
@@ -835,7 +1098,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             m.catCtor = cl.getConstructor(String.class, String.class, long.class, List.class, long.class, List.class);
         } catch (Throwable ignored) {
         }
-        CATS.put(cl, m);
+        if (m.useTime != null && m.detail != null && m.last != null && m.catId != null
+                && m.catType != null && m.apps != null && m.catCtor != null) {
+            CATS.put(cl, m);
+        }
         return m;
     }
 
@@ -858,7 +1124,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
-        UNLOCKS.put(cl, m);
+        if (m.unlockTimes != null && m.unlocks != null && m.last != null
+                && m.firstTime != null && m.unlockCtor != null) {
+            UNLOCKS.put(cl, m);
+        }
         return m;
     }
 
@@ -905,17 +1174,23 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     // ------------------------------------------------------------ 使用时长
 
-    private static List<Object> trimUsageList(List<?> src) {
-        List<Object> out = new ArrayList<>(src.size());
+    /** 逐元素处理；A4/A6：没有元素变化时返回原 list 引用（调用方据此判断「没动」），不变时不新建 ArrayList。 */
+    private static List<?> trimUsageList(List<?> src) {
+        List<Object> out = null;
         long before = 0, after = 0;
-        for (Object du : src) {
+        for (int i = 0; i < src.size(); i++) {
+            Object du = src.get(i);
             Object t = du;
             try {
                 t = trimDeviceAppUsage(du);
             } catch (Throwable e) {
-                XposedBridge.log(TAG + "element skip: " + e);
+                logElementSkip(e);
             }
-            out.add(t);
+            if (t != du && out == null) {
+                out = new ArrayList<>(src.size());
+                for (int j = 0; j < i; j++) out.add(src.get(j));
+            }
+            if (out != null) out.add(t);
             try {
                 Model m = deviceModel(du.getClass());
                 before += asLong(m.total.invoke(du));
@@ -925,9 +1200,19 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
         if (sApplyLog < 8) {
             sApplyLog++;
-            XposedBridge.log(TAG + "apply n=" + src.size() + " total " + before + " -> " + after);
+            XposedBridge.log(TAG + "apply n=" + src.size() + " total " + before + " -> " + after
+                    + (out == null ? " (unchanged)" : ""));
         }
-        return out;
+        return out == null ? src : out;
+    }
+
+    /** A6：element skip 限流（最多 10 条，带序号）。 */
+    private static void logElementSkip(Throwable e) {
+        synchronized (LOG_LOCK) {
+            if (sElementSkipLog >= MAX_ERR_LOGS) return;
+            sElementSkipLog++;
+            XposedBridge.log(TAG + "element skip (" + sElementSkipLog + "/" + MAX_ERR_LOGS + "): " + e);
+        }
     }
 
     private static Object trimDeviceAppUsage(Object du) throws Exception {
@@ -945,6 +1230,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         long removed = 0;
         long appGone = 0;
         long[] sub = null;
+        boolean hidOne = false;         // A2：只要列表里真的隐掉了某个 App（哪怕 useTime=0）就要返回新对象
         List<String> hide = sHideApps;
         Map<String, Object> newApps = null;
         if (apps != null && !apps.isEmpty()) {
@@ -954,6 +1240,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                 String pkg = pkgOf(app);
                 if (!hide.isEmpty() && pkg != null && hide.contains(pkg)) {
                     // 整应用隐藏：不进 appDetail，并把它的小时桶累计起来
+                    hidOne = true;
                     appGone += useTimeOf(app);
                     List<?> ad = detailOf(app);
                     if (detail != null && ad != null && ad.size() == detail.size()) {
@@ -983,6 +1270,11 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
 
         List<?> newDetail = trimDetail(detail, wins);
+        boolean hasDetail = detail != null && !detail.isEmpty();
+        long detailBefore = 0;
+        if (hasDetail) {
+            for (Object v : detail) detailBefore += asLong(v);
+        }
         long detailDeduct = 0;
         if (sub != null && newDetail != null && newDetail.size() == sub.length) {
             List<Object> after = new ArrayList<>(newDetail.size());
@@ -995,8 +1287,20 @@ public class HookEntry implements IXposedHookLoadPackage {
             newDetail = after;
         }
         boolean detailChanged = detail != null && newDetail != detail;
-        long cut = removed + (detailDeduct > 0 ? detailDeduct : appGone);
-        long newTotal = Math.max(0L, total - cut);
+        long newTotal;
+        if (hasDetail) {
+            // A2 口径统一：detail 在就按「detail 实际减少量」扣 total（窗口裁剪 + 隐藏 App 的 sub 都已体现在 newDetail 里），
+            // 不再拿 Σapp 的 removed 去扣 total——Σapps 实测约 1.37×total，会把 total 扣成 0 而柱状图/列表还在。
+            // 保证裁后「detail 各桶之和 ≈ newTotal」（原口径：detail 之和 == totalDuration）。
+            long detailAfter = 0;
+            for (Object v : newDetail) detailAfter += asLong(v);
+            long detailCut = Math.max(0L, detailBefore - detailAfter);
+            newTotal = Math.max(0L, total - detailCut);
+        } else {
+            // detail 不存在（null/空）→ 保留旧算法兜底：按 Σremoved + 隐藏 App 的用量扣
+            long cut = removed + (detailDeduct > 0 ? detailDeduct : appGone);
+            newTotal = Math.max(0L, total - cut);
+        }
         Map<?, ?> outApps = newApps == null ? apps : newApps;
         Map<?, ?> outCats = newCats == null ? cats : newCats;
 
@@ -1026,22 +1330,35 @@ public class HookEntry implements IXposedHookLoadPackage {
                 }
             } catch (Throwable t) {
                 // 加成出任何问题都按「没加」处理：绝不能让原来「藏」的功能变差
-                XposedBridge.log(TAG + " add skipped: " + t);
+                logAddSkip("add skipped: " + t);
             }
         }
 
-        if (!capHit && !addHit && removed == 0 && !detailChanged && appGone == 0) return du;
+        if (!capHit && !addHit && removed == 0 && !detailChanged && appGone == 0
+                && !hidOne && newTotal == total) return du;
         return m.devCtor.newInstance(newTotal, newDetail, outApps, outCats, last);
+    }
+
+    /** A6：add skip 类异常日志限流（最多 10 条，带序号）。 */
+    private static void logAddSkip(String msg) {
+        synchronized (LOG_LOCK) {
+            if (sAddSkipLog >= MAX_ERR_LOGS) return;
+            sAddSkipLog++;
+            XposedBridge.log(TAG + " " + msg + " (" + sAddSkipLog + "/" + MAX_ERR_LOGS + ")");
+        }
     }
 
     // ------------------------------------------------------------ 总时长上限
 
-    /** 上限（毫秒）：按 detail 的小时桶数推出「几天」，周/月视图按天 × 上限。 */
+    /** 上限（毫秒）：按 detail 的桶数推出「几天」，周/月视图按天 × 上限（A3：非 24 桶时 size 即天数）。 */
     private static long capMsFor(List<?> detail) {
         int cap = sCapMinutes;
         if (cap <= 0) return 0L;
-        int days = (detail != null && !detail.isEmpty() && detail.size() % 24 == 0)
-                ? Math.max(1, detail.size() / 24) : 1;
+        int days = 1;
+        if (detail != null && !detail.isEmpty()) {
+            // 24 的倍数 → 小时桶，每 24 个一天；否则是聚合天桶（周 7 / 月 30），一个元素一天
+            days = detail.size() % 24 == 0 ? Math.max(1, detail.size() / 24) : detail.size();
+        }
         return (long) cap * 60_000L * days;
     }
 
@@ -1148,7 +1465,8 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     private static long removedUnits(Object item, List<int[]> wins) throws Exception {
         List<?> d = detailOf(item);
-        if (d == null || d.isEmpty() || d.size() % 24 != 0) return 0;
+        if (d == null || d.isEmpty()) return 0;
+        // A3：小时桶（24 的倍数）与周/月聚合天桶都交给 trimDetail 裁，removed 跟着新 trimDetail 走
         long before = 0;
         for (Object v : d) before += asLong(v);
         long after = 0;
@@ -1156,11 +1474,37 @@ public class HookEntry implements IXposedHookLoadPackage {
         return Math.max(0L, before - after);
     }
 
-    /** 每小时按“窗口外的分钟数”封顶；整小时被窗口覆盖就归零。返回原 list 表示没变。 */
+    /**
+     * 小时桶（24 的倍数）：每小时按“窗口外的分钟数”封顶；整小时被窗口覆盖就归零。
+     * A3：周/月聚合天桶（大小不是 24 的倍数，7/30 个「每天一个数」）：没有小时分布，
+     *     按窗口并集的覆盖比例等比例折减（Math.round，夹在 0..原值）——近似处理。
+     * 返回原 list 表示没变。
+     */
     private static List<?> trimDetail(List<?> d, List<int[]> wins) {
-        if (d == null || d.isEmpty() || d.size() % 24 != 0 || wins.isEmpty()) return d;
-        boolean changed = false;
+        if (d == null || d.isEmpty() || wins == null || wins.isEmpty()) return d;
         int n = d.size();
+        if (n % 24 != 0) {
+            // 聚合天桶无小时分布，按覆盖比例近似（与解锁周/月口径一致）
+            double ratio = Cfg.coverageRatio(wins);
+            if (ratio <= 0) return d;
+            boolean changed = false;
+            List<Object> out = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                long v = asLong(d.get(i));
+                long nv;
+                if (v <= 0) {
+                    nv = v;
+                } else if (ratio >= 1.0) {
+                    nv = 0L;
+                } else {
+                    nv = Math.max(0L, Math.min(v, Math.round(v * (1.0 - ratio))));
+                }
+                if (nv != v) changed = true;
+                out.add(nv);
+            }
+            return changed ? out : d;
+        }
+        boolean changed = false;
         List<Object> out = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             Object raw = d.get(i);
@@ -1342,7 +1686,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                 addedTotal += x;
             } catch (Throwable t) {
                 // 单条失败只跳过这一条：加成出问题也绝不能让原来的「藏」变差
-                XposedBridge.log(TAG + " add skip " + pkg + ": " + t);
+                logAddSkip("add skip " + pkg + ": " + t);
             }
         }
         if (addedTotal <= 0) return null;
@@ -1885,20 +2229,66 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     // ------------------------------------------------------------ 解锁次数
 
+    /** A4：List<UnlockUsage> 逐元素处理；全部元素都没变时返回原 list 引用（不新建）。 */
+    private static List<?> trimUnlockList(List<?> src) {
+        List<Object> out = null;
+        for (int i = 0; i < src.size(); i++) {
+            Object u = src.get(i);
+            Object t = u;
+            if (u != null) {
+                try {
+                    t = trimUnlockUsage(u);
+                } catch (Throwable e) {
+                    logElementSkip(e);
+                }
+            }
+            if (t != u && out == null) {
+                out = new ArrayList<>(src.size());
+                for (int j = 0; j < i; j++) out.add(src.get(j));
+            }
+            if (out != null) out.add(t);
+        }
+        return out == null ? src : out;
+    }
+
     private static Object trimUnlockUsage(Object usage) throws Exception {
         Class<?> cl = usage.getClass();
         Model m = unlockModel(cl);
         if (m.unlocks == null || m.unlockCtor == null) throw new NoSuchMethodException(cl.getName());
 
         List<?> unlocks = (List<?>) m.unlocks.invoke(usage);
-        if (unlocks == null || unlocks.isEmpty()) return usage;
-        List<int[]> wins = sWindows;
+        List<int[]> wins = sWindows == null ? Collections.<int[]>emptyList() : sWindows;
         int addUnlock = Math.max(0, sAddUnlock);
         if (wins.isEmpty() && addUnlock <= 0) return usage;     // 既不裁也不加 → 原样
 
-        int times = asInt(m.unlockTimes.invoke(usage));
-        int last = asInt(m.last.invoke(usage));
-        long first = asLong(m.firstTime.invoke(usage));
+        int times = m.unlockTimes == null ? 0 : asInt(m.unlockTimes.invoke(usage));
+        int last = m.last == null ? 0 : asInt(m.last.invoke(usage));
+        long first = m.firstTime == null ? 0L : asLong(m.firstTime.invoke(usage));
+
+        // A4：unlocks 为空但 unlockTimes>0（只有次数、没有明细）不能直接放过：
+        // 按覆盖比例折减 unlockTimes 与上期 lastCycle，再叠 addUnlock，用 unlockCtor 造新对象
+        if (unlocks == null || unlocks.isEmpty()) {
+            int newTimes = times;
+            int newLast = last;
+            if (!wins.isEmpty()) {
+                double ratio = Cfg.coverageRatio(wins);
+                newTimes = Cfg.scaleCount(times, ratio);
+                newLast = Cfg.scaleCount(last, ratio);
+            }
+            if (addUnlock > 0) {
+                newTimes += addUnlock;
+                newLast += addUnlock;
+            }
+            long newFirst = (times > 0 && newTimes == 0) ? 0L : first;
+            if (newTimes == times && newLast == last && newFirst == first) return usage;
+            if (sUnlockLog < 8) {
+                sUnlockLog++;
+                XposedBridge.log(TAG + "unlock apply (empty unlocks) times " + times + " -> " + newTimes
+                        + " last " + last + " -> " + newLast);
+            }
+            List<?> keep = unlocks == null ? Collections.emptyList() : unlocks;
+            return m.unlockCtor.newInstance(newTimes, keep, newLast, newFirst);
+        }
         int n = unlocks.size();
         int[] vals = new int[n];
         for (int i = 0; i < n; i++) vals[i] = asInt(unlocks.get(i));
@@ -1964,7 +2354,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                 }
             } catch (Throwable t) {
                 // 加解锁失败就退回「只裁」，绝不影响原来的隐藏
-                XposedBridge.log(TAG + " unlock add skipped: " + t);
+                logAddSkip("unlock add skipped: " + t);
                 outVals = base;
                 added = 0;
             }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.yizhixiaoyangyang.screentime"
-    android:versionCode="19"
-    android:versionName="4.3">
+    android:versionCode="20"
+    android:versionName="4.4">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
 
@@ -19,12 +19,37 @@
             android:name=".MainActivity"
             android:label="我真没玩手机"
             android:exported="true"
-            android:excludeFromRecents="false">
+            android:excludeFromRecents="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+            <!-- 不再挂桌面 LAUNCHER：桌面入口挪到下面的 LauncherAlias，可随时禁用/恢复。
+                 MODULE_SETTINGS：LSPosed / Vector 管理器「打开」入口；
+                 INFO：系统「设置→应用详情→打开」与 getLaunchIntentForPackage 的兜底入口（图标隐藏后靠它进来恢复） -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.INFO" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 桌面图标入口：只是一个 alias，启用状态就是「桌面图标是否隐藏」的唯一真相源 -->
+        <activity-alias
+            android:name="io.github.yizhixiaoyangyang.screentime.LauncherAlias"
+            android:targetActivity=".MainActivity"
+            android:label="我真没玩手机"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher"
+            android:enabled="true"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <!-- 反向加成设置页：从首页「我在玩手机啊」卡片进入，不对外暴露 -->
         <activity
@@ -32,7 +57,8 @@
             android:label="我在玩手机啊"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:exported="false"
-            android:windowSoftInputMode="adjustResize" />
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
 
         <!-- 只读配置出口：XSharedPreferences 读不到时的退路，exported 无自定义权限，只暴露 query -->
         <provider

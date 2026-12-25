@@ -113,24 +113,58 @@ public final class Cfg {
         return sb.toString();
     }
 
-    /** 窗口 [start,end) 与 [hs,he) 的重叠分钟数；支持跨零点窗口。 */
+    /** 窗口 [start,end) 与 [hs,he) 的重叠分钟数；支持跨零点窗口，越界端点夹到 0..1440。 */
     public static long overlapMinutes(int start, int end, long hs, long he) {
-        if (start == end) return 0;
-        if (start < end) {
-            return Math.max(0L, Math.min(he, end) - Math.max(hs, start));
+        int s = clampInt(start, 0, 1440);
+        int e = clampInt(end, 0, 1440);
+        if (s == e) return 0;
+        long h0 = Math.max(0L, Math.min(1440L, hs));
+        long h1 = Math.max(0L, Math.min(1440L, he));
+        if (h1 <= h0) return 0L;
+        if (s < e) {
+            return Math.max(0L, Math.min(h1, e) - Math.max(h0, s));
         }
-        long a = Math.max(0L, Math.min(he, 1440L) - Math.max(hs, start));
-        long b = Math.max(0L, Math.min(he, end) - Math.max(hs, 0L));
+        long a = Math.max(0L, Math.min(h1, 1440L) - Math.max(h0, s));
+        long b = Math.max(0L, Math.min(h1, e) - Math.max(h0, 0L));
         return a + b;
     }
 
-    /** 多个窗口对某小时的覆盖（并集语义，最多 60 分钟）。 */
+    /** 多个窗口对某小时的覆盖（逐分钟并集，最多 60 分钟）。 */
     public static long coveredMinutes(List<int[]> wins, long hs, long he) {
-        long sum = 0;
-        for (int[] w : wins) {
-            sum += overlapMinutes(w[0], w[1], hs, he);
+        if (wins == null || wins.isEmpty()) return 0L;
+        long h0 = Math.max(0L, Math.min(1440L, hs));
+        long h1 = Math.max(0L, Math.min(1440L, he));
+        if (h1 <= h0) return 0L;
+        List<int[]> segs = new ArrayList<>();
+        for (int[] seg : windowSegments(wins)) {
+            int a = Math.max((int) h0, seg[0]);
+            int b = Math.min((int) h1, seg[1]);
+            if (b > a) segs.add(new int[]{a, b});
         }
-        return Math.min(60L, sum);
+        if (segs.isEmpty()) return 0L;
+        java.util.Collections.sort(segs, new java.util.Comparator<int[]>() {
+            @Override
+            public int compare(int[] x, int[] y) {
+                if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
+                if (x[1] == y[1]) return 0;
+                return x[1] > y[1] ? -1 : 1;
+            }
+        });
+        long total = 0;
+        int curS = segs.get(0)[0];
+        int curE = segs.get(0)[1];
+        for (int i = 1; i < segs.size(); i++) {
+            int[] g = segs.get(i);
+            if (g[0] <= curE) {
+                if (g[1] > curE) curE = g[1];
+            } else {
+                total += curE - curS;
+                curS = g[0];
+                curE = g[1];
+            }
+        }
+        total += curE - curS;
+        return total;
     }
 
     // ==================== v4.1 冲突裁决：窗口重叠与整小时覆盖（纯函数，CoreTest 覆盖） ====================
@@ -208,6 +242,7 @@ public final class Cfg {
     }
 
     public static String joinApps(List<String> apps) {
+        if (apps == null) return "";
         StringBuilder sb = new StringBuilder();
         for (String a : apps) {
             if (a == null || a.trim().isEmpty()) continue;
@@ -217,9 +252,13 @@ public final class Cfg {
         return sb.toString();
     }
 
-    /** 一段窗口的时长（分钟），跨零点按 24 小时补齐。 */
+    /** 一段窗口的时长（分钟），跨零点按 24 小时补齐；零长 / 非法返回 0。 */
     public static int windowMinutes(int[] w) {
-        int d = w[1] - w[0];
+        if (w == null || w.length < 2) return 0;
+        int s = clampInt(w[0], 0, 1440);
+        int e = clampInt(w[1], 0, 1440);
+        if (s == e) return 0;
+        int d = e - s;
         return d > 0 ? d : d + 1440;
     }
 
@@ -303,7 +342,8 @@ public final class Cfg {
         return h % span - jitter;
     }
 
-    /** 当天的窗口：起止各偏移 ±jitter 分钟（按日期+窗口序号定种，同一天内不变）。 */
+    /** 当天的窗口：起止各偏移 ±jitter 分钟（按日期+窗口序号定种，同一天内不变）。
+     *  零长窗口不抖动；全天窗口（0-1440 / 23:59 归一）保持原样；抖动后必须仍是合法窗口（不反转、不折回 0 点）。 */
     public static List<int[]> jitterWindows(List<int[]> wins, int jitter, Calendar now) {
         int j = clampJitter(jitter);
         if (j == 0 || wins == null || wins.isEmpty()) return wins;
@@ -313,10 +353,21 @@ public final class Cfg {
         List<int[]> out = new ArrayList<>(wins.size());
         for (int i = 0; i < wins.size(); i++) {
             int[] w = wins.get(i);
-            int s = mod1440(w[0] + jitterOffset(day, i, 1, j));
-            int e = mod1440(w[1] + jitterOffset(day, i, 2, j));
-            if (s == e) e = mod1440(s + 1);
-            out.add(new int[]{s, e});
+            if (w == null || w.length < 2) continue;
+            int s0 = clampInt(w[0], 0, 1440);
+            int e0 = clampInt(w[1], 0, 1440);
+            if (s0 == e0 || (s0 == 0 && e0 == 1440)) {
+                out.add(new int[]{s0, e0});
+                continue;
+            }
+            int ns = clampInt(s0 + jitterOffset(day, i, 1, j), 0, 1440);
+            int ne = clampInt(e0 + jitterOffset(day, i, 2, j), 0, 1440);
+            boolean ok = s0 < e0 ? (ns < ne) : (ns > ne && ns < 1440);
+            if (!ok) {                                  // 幅度不够就别抖，保持原窗口
+                ns = s0;
+                ne = e0;
+            }
+            out.add(new int[]{ns, ne});
         }
         return out;
     }
@@ -334,7 +385,12 @@ public final class Cfg {
     /** 一份解析好的配置快照（hook 端直接吃这个）。 */
     public static final class Snapshot {
         public boolean enabled = true;
+        /** 抖动后的窗口（hook 端用这个）。 */
         public List<int[]> windows = new ArrayList<>();
+        /** 配置里的原始窗口（没抖动的），界面读取 / 回写都用它，避免抖动结果被写回配置。 */
+        public List<int[]> rawWindows = new ArrayList<>();
+        /** 配置源里到底有没有配置项（一条都没读到 = 没配过；hook 端据此 fail-closed）。 */
+        public boolean configured = false;
         public List<String> hideApps = new ArrayList<>();
         public String scope = SCOPE_ALL;
         public String weekdays = DEFAULT_WEEKDAYS;
@@ -364,7 +420,7 @@ public final class Cfg {
 
         /** 有没有「要干活」的内容：没开、或什么都没有就不动数据。 */
         public boolean hasWork() {
-            return enabled && (!windows.isEmpty() || !hideApps.isEmpty() || cap > 0);
+            return enabled && (!windows.isEmpty() || !hideApps.isEmpty() || cap > 0 || hasAdd());
         }
     }
 
@@ -414,21 +470,34 @@ public final class Cfg {
                 || keys.contains(KEY_ADD_CARRIER) || keys.contains(KEY_ADD_SPREAD);
     }
 
+    /** 配置源里有没有任何一条真正的配置（不含 KEY_VER / KEY_MIGRATED 这类标记）。 */
+    private static final String[] CONFIG_KEYS = {
+            KEY_ENABLED, KEY_WINDOWS, KEY_START_OLD, KEY_END_OLD, KEY_HIDE_APPS,
+            KEY_SCOPE, KEY_WEEKDAYS, KEY_TODAY, KEY_CAP, KEY_JITTER,
+            KEY_ADD_TOTAL, KEY_ADD_APPS, KEY_ADD_UNLOCK, KEY_ADD_WINDOWS,
+            KEY_ADD_CARRIER, KEY_ADD_SPREAD
+    };
+
     /** 把配置源解析成快照：窗口按「当天日期 + 序号」做抖动，其余按默认值兜底。 */
     public static Snapshot fromSource(Reader r, Calendar now) {
         Snapshot s = new Snapshot();
         if (r == null) return s;
+        for (String k : CONFIG_KEYS) {
+            if (r.get(k) != null) { s.configured = true; break; }
+        }
         s.enabled = parseBool(r.get(KEY_ENABLED), true);
         String raw = windowsFromLegacy(r.get(KEY_WINDOWS),
                 parseInt(r.get(KEY_START_OLD), 30), parseInt(r.get(KEY_END_OLD), 420));
         s.jitter = clampJitter(parseInt(r.get(KEY_JITTER), 0));
-        s.windows = jitterWindows(parse(raw), s.jitter, now);
+        s.rawWindows = parse(raw);
+        s.windows = jitterWindows(s.rawWindows, s.jitter, now);
         s.hideApps = parseApps(r.get(KEY_HIDE_APPS));
         String scope = r.get(KEY_SCOPE);
         s.scope = scope == null || scope.trim().isEmpty()
                 ? SCOPE_ALL : scope.trim().toLowerCase(Locale.ROOT);
         String wd = r.get(KEY_WEEKDAYS);
-        s.weekdays = wd == null || wd.trim().isEmpty() ? DEFAULT_WEEKDAYS : wd.trim();
+        // 空串 = 用户把自定义星期全取消（= 永不生效），不能回落成周一到周五；只有键不存在才用默认值
+        s.weekdays = wd == null ? DEFAULT_WEEKDAYS : wd.trim();
         String today = r.get(KEY_TODAY);
         s.today = today == null ? "" : today.trim();
         s.cap = Math.max(0, Math.min(1440, parseInt(r.get(KEY_CAP), 0)));
@@ -451,6 +520,7 @@ public final class Cfg {
         if (wins == null || wins.isEmpty()) return 0L;
         boolean[] mask = new boolean[1440];
         for (int[] w : wins) {
+            if (w == null || w.length < 2) continue;
             int s = Math.max(0, Math.min(1440, w[0]));
             int e = Math.max(0, Math.min(1440, w[1]));
             if (s == e) continue;

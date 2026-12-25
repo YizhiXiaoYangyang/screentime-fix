@@ -52,19 +52,28 @@ public class MainActivity extends Activity {
     private ScrollView mScroll;
 
     private Ui.Switch mSwitch;
+    /** 隐藏桌面图标开关：独立即时生效，不进 Store、不走底部「保存」。 */
+    private Ui.Switch mIconSwitch;
     private Ui.Timeline mTimeline;
     private TextView mStatusTitle;
     private TextView mStatusSub;
     private TextView mBigTotal;
     private TextView mPercent;
     private TextView mScaleLabels;
+    /** 建界面时的深浅色模式；onConfigurationChanged 发现它变了才重建（Ui 的颜色都是建页面时算的固定值）。 */
+    private boolean mBuiltNight;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
         applyInsets();
-        load();
+        if (savedInstanceState != null) {
+            // 进程被回收后重建：恢复未保存的编辑，不再从 Store 读（避免把手上的改动覆盖掉）
+            restoreState(savedInstanceState);
+        } else {
+            load();
+        }
         playIntro();
     }
 
@@ -72,12 +81,28 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshStatus();
+        // 每次回到页面都按系统里的组件状态重读一次（外部用 adb 改过也能对齐）
+        syncIconSwitch();
+    }
+
+    /**
+     * configChanges 里带 uiMode，深色/浅色切换不会重建 Activity；但 Ui 的配色是建界面时定死的固定值
+     * （背景、卡片色不动、动态取的文字色却会变），所以只在夜间模式真的变了时重建一次；
+     * 重建会先走 onSaveInstanceState，未保存的编辑靠 restoreState 原样放回来。
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (Ui.night(this) != mBuiltNight) {
+            recreate();
+        }
     }
 
     // ==================== 构建界面 ====================
 
     private void buildUi() {
         boolean night = Ui.night(this);
+        mBuiltNight = night;
         int bg = Ui.bg(this);
 
         FrameLayout root = new FrameLayout(this);
@@ -289,6 +314,44 @@ public class MainActivity extends Activity {
 
         mScrollBody.addView(ruleCard, cardLp());
 
+        // ---- 隐藏桌面图标 ----
+        Ui.Card iconCard = new Ui.Card(this);
+        iconCard.setPadding(Ui.dp(this, 18), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout iconRow = new LinearLayout(this);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        iconRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout iconTexts = new LinearLayout(this);
+        iconTexts.setOrientation(LinearLayout.VERTICAL);
+        iconRow.addView(iconTexts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView iconTitle = Ui.label(this, "隐藏桌面图标", 15, Ui.text(this));
+        iconTitle.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                android.graphics.Typeface.NORMAL));
+        iconTexts.addView(iconTitle);
+
+        TextView iconSub = Ui.label(this,
+                "隐藏后可从 LSPosed 管理器 → 模块 → 打开，或系统设置 → 应用详情 → 打开。切换立即生效。",
+                12, Ui.sub(this));
+        iconSub.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams iconSubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        iconSubLp.topMargin = Ui.dp(this, 4);
+        iconTexts.addView(iconSub, iconSubLp);
+
+        mIconSwitch = new Ui.Switch(this);
+        mIconSwitch.setChecked(LauncherIcon.isIconHidden(this));
+        mIconSwitch.setOnChange(this::onIconSwitchChanged);
+        LinearLayout.LayoutParams iconSwLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 54), Ui.dp(this, 32));
+        iconSwLp.leftMargin = Ui.dp(this, 10);
+        iconRow.addView(mIconSwitch, iconSwLp);
+
+        iconCard.addView(iconRow);
+        mScrollBody.addView(iconCard, cardLp());
+
         // ---- 快速套用 ----
         TextView quickTitle = Ui.label(this, "快速套用", 12, Ui.sub(this));
         LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(
@@ -384,7 +447,7 @@ public class MainActivity extends Activity {
         osLp.topMargin = Ui.dp(this, 14);
         mScrollBody.addView(openStats, osLp);
 
-        TextView ver = Ui.label(this, "v4.1 · 作用域只勾「设置」", 11, Ui.sub(this));
+        TextView ver = Ui.label(this, versionLabel() + " · 作用域只勾「设置」", 11, Ui.sub(this));
         ver.setAlpha(0.75f);
         ver.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
@@ -488,7 +551,8 @@ public class MainActivity extends Activity {
         // 配置存在模块自己的 SharedPreferences 里（首次会自动把 Settings.Global 的老值搬过来）
         Cfg.Snapshot s = Store.load(this);
         mWindows.clear();
-        mWindows.addAll(s.windows);   // 允许为空：空 = 不隐藏
+        // 必须用未抖动的 rawWindows：s.windows 是抖动后的（hook 端用），拿它填再保存会把当天偏移写回配置、每天叠一层
+        mWindows.addAll(s.rawWindows);   // 允许为空：空 = 不隐藏
         mHideApps.clear();
         mHideApps.addAll(s.hideApps);
         mScope = s.scope;
@@ -497,12 +561,64 @@ public class MainActivity extends Activity {
         mCap = s.cap;
         mJitter = s.jitter;
 
-        mSwitch.setChecked(s.enabled);
+        afterLoad(s.enabled);
+    }
+
+    /** 字段就位后把开关绑上并整页刷新（首次 load 与进程重建恢复共用）。 */
+    private void afterLoad(boolean enabled) {
+        mSwitch.setChecked(enabled);
         mSwitch.setOnChange(this::refreshStatus);
         rebuildList();
         rebuildAppsList();
         refreshScopeRows();
         refreshStatus();
+    }
+
+    // ==================== 进程重建恢复 ====================
+
+    private static final String ST_WINDOWS = "st_windows";
+    private static final String ST_HIDE_APPS = "st_hide_apps";
+    private static final String ST_ENABLED = "st_enabled";
+    private static final String ST_SCOPE = "st_scope";
+    private static final String ST_WEEKDAYS = "st_weekdays";
+    private static final String ST_TODAY = "st_today";
+    private static final String ST_CAP = "st_cap";
+    private static final String ST_JITTER = "st_jitter";
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putSerializable(ST_WINDOWS, new ArrayList<>(mWindows));
+        outState.putStringArrayList(ST_HIDE_APPS, new ArrayList<>(mHideApps));
+        outState.putBoolean(ST_ENABLED, mSwitch.isChecked());
+        outState.putString(ST_SCOPE, mScope);
+        outState.putString(ST_WEEKDAYS, mWeekdays);
+        outState.putString(ST_TODAY, mToday);
+        outState.putInt(ST_CAP, mCap);
+        outState.putInt(ST_JITTER, mJitter);
+    }
+
+    /** 进程被回收后回来：把未保存的编辑原样放回控件，不读 Store。 */
+    private void restoreState(Bundle b) {
+        mWindows.clear();
+        Object saved = b.getSerializable(ST_WINDOWS);
+        if (saved instanceof List) {
+            for (Object o : (List<?>) saved) {
+                if (!(o instanceof int[]) || ((int[]) o).length < 2) continue;
+                int[] a = (int[]) o;
+                mWindows.add(new int[]{a[0], a[1]});
+            }
+        }
+        mHideApps.clear();
+        ArrayList<String> apps = b.getStringArrayList(ST_HIDE_APPS);
+        if (apps != null) mHideApps.addAll(apps);
+        mScope = b.getString(ST_SCOPE, Cfg.SCOPE_ALL);
+        mWeekdays = b.getString(ST_WEEKDAYS, Cfg.DEFAULT_WEEKDAYS);
+        mToday = b.getString(ST_TODAY, "");
+        mCap = b.getInt(ST_CAP, 0);
+        mJitter = b.getInt(ST_JITTER, 0);
+
+        afterLoad(b.getBoolean(ST_ENABLED, mSwitch.isChecked()));
     }
 
     /**
@@ -514,14 +630,28 @@ public class MainActivity extends Activity {
         boolean on = mSwitch.isChecked();
         mStatusTitle.setText(on ? "已开启" : "已关闭");
         mStatusTitle.setTextColor(on ? Ui.text(this) : Ui.sub(this));
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        boolean todayExpired = isTodayExpired(now);
         if (!on) {
             mStatusSub.setText("统计会显示真实数据");
-        } else if (!Cfg.shouldApply(mScope, mWeekdays, mToday, java.util.Calendar.getInstance())) {
+        } else if (todayExpired) {
+            // 「仅指定日期」过了：别写成「今天不在生效范围（每天）」那种自相矛盾的句子
+            mStatusSub.setText("仅指定日期 " + mToday.trim() + " 已过期，点「仅指定日期」可清除");
+        } else if (!Cfg.shouldApply(mScope, mWeekdays, mToday, now)) {
             mStatusSub.setText("今天不在生效范围（" + scopeText() + "），数字显示真实的");
         } else {
             mStatusSub.setText("作用域勾了「设置」并打开一次时长页面即生效");
         }
         updateTotals();
+    }
+
+    /** 「仅指定日期」填了过去的日期（一次性生效已经用完）。 */
+    private boolean isTodayExpired(java.util.Calendar now) {
+        if (mToday == null) return false;
+        String t = mToday.trim();
+        if (t.isEmpty()) return false;
+        // yyyy-MM-dd 字典序即时间序
+        return t.compareTo(Cfg.ymd(now)) < 0;
     }
 
     private void rebuildList() {
@@ -613,10 +743,10 @@ public class MainActivity extends Activity {
     }
 
     private void updateTotals() {
-        int total = 0;
-        for (int[] w : mWindows) total += Cfg.windowMinutes(w);
+        // 按并集算：两段时间重叠时不能重复计数，占比封顶 100%
+        int total = (int) Cfg.coveredMinutesPerDay(mWindows);
         mBigTotal.setText((total / 60) + " 小时 " + (total % 60) + " 分");
-        int pct = total * 100 / 1440;
+        int pct = Math.min(100, total * 100 / 1440);
         mPercent.setText(pct + "%");
         mPercent.setTextColor(total == 0 ? Ui.sub(this) : Ui.accent(this));
         mTimeline.setWindows(mWindows);
@@ -878,7 +1008,14 @@ public class MainActivity extends Activity {
     private void refreshScopeRows() {
         if (mScopeValue == null) return;
         mScopeValue.setText(scopeText());
-        mTodayValue.setText(mToday == null || mToday.isEmpty() ? "不限制" : mToday);
+        String today = mToday == null ? "" : mToday.trim();
+        if (today.isEmpty()) {
+            mTodayValue.setText("不限制");
+        } else if (isTodayExpired(java.util.Calendar.getInstance())) {
+            mTodayValue.setText(today + "（已过期）");
+        } else {
+            mTodayValue.setText(today);
+        }
         mCapValue.setText(mCap <= 0 ? "不限" : durText(mCap));
         mJitterValue.setText(mJitter <= 0 ? "关闭" : "±" + mJitter + " 分钟");
     }
@@ -949,6 +1086,25 @@ public class MainActivity extends Activity {
     }
 
     private void pickToday() {
+        if (isTodayExpired(java.util.Calendar.getInstance())) {
+            // 过期的那一天已经过去：给个一键清除，另外留着改日期
+            new AlertDialog.Builder(this, dlgTheme())
+                    .setTitle("仅指定日期已过期")
+                    .setMessage(mToday.trim() + " 已经过去，现在不会生效。")
+                    .setPositiveButton("清除", (d, w) -> {
+                        mToday = "";
+                        refreshScopeRows();
+                        refreshStatus();
+                    })
+                    .setNegativeButton("改日期", (d, w) -> showTodayPicker())
+                    .setNeutralButton("取消", null)
+                    .show();
+            return;
+        }
+        showTodayPicker();
+    }
+
+    private void showTodayPicker() {
         java.util.Calendar c = java.util.Calendar.getInstance();
         try {
             if (mToday != null && mToday.length() == 10) {
@@ -993,21 +1149,25 @@ public class MainActivity extends Activity {
         hLp.topMargin = Ui.dp(this, 6);
         box.addView(hint, hLp);
 
-        new AlertDialog.Builder(this, dlgTheme())
+        final AlertDialog capDlg = new AlertDialog.Builder(this, dlgTheme())
                 .setTitle("每日总时长上限")
                 .setView(box)
-                .setPositiveButton("确定", (d, w) -> {
-                    try {
-                        mCap = Math.max(0, Math.min(1440,
-                                Integer.parseInt(input.getText().toString().trim())));
-                    } catch (Throwable t) {
-                        toast("填数字（分钟），0 = 不限");
-                        return;
-                    }
-                    refreshScopeRows();
-                })
+                .setPositiveButton("确定", null)
                 .setNegativeButton("取消", null)
-                .show();
+                .create();
+        capDlg.show();
+        // 填错时别关：Builder 默认点完就 dismiss，提示完就把用户手打的东西吞掉了
+        capDlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                mCap = Math.max(0, Math.min(1440,
+                        Integer.parseInt(input.getText().toString().trim())));
+            } catch (Throwable t) {
+                toast("填数字（分钟），0 = 不限");
+                return;
+            }
+            refreshScopeRows();
+            capDlg.dismiss();
+        });
     }
 
     private void editJitter() {
@@ -1024,6 +1184,33 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    // ==================== 隐藏桌面图标 ====================
+
+    /**
+     * 即时切换桌面图标显隐：改的是 LauncherAlias 的组件启用状态（状态存在系统里，不写 SharedPreferences）。
+     * 独立开关，不走底部「保存」，也不参与 Store.save。
+     */
+    private void onIconSwitchChanged() {
+        boolean wantHidden = mIconSwitch.isChecked();
+        if (LauncherIcon.setIconHidden(this, wantHidden)) {
+            toast(wantHidden
+                    ? "桌面图标已隐藏；需要时从 LSPosed 管理器或 系统设置→应用详情 重新打开"
+                    : "桌面图标已恢复");
+        } else {
+            mIconSwitch.setChecked(!wantHidden);
+            toast("修改桌面图标失败");
+        }
+        // 以系统里的实际状态再对齐一次
+        syncIconSwitch();
+    }
+
+    /** 开关状态以系统组件状态为准；setChecked 是程序设置，不会再触发 OnChange。 */
+    private void syncIconSwitch() {
+        if (mIconSwitch == null) return;
+        boolean hidden = LauncherIcon.isIconHidden(this);
+        if (mIconSwitch.isChecked() != hidden) mIconSwitch.setChecked(hidden);
+    }
+
     // ==================== 保存 ====================
 
     private void save() {
@@ -1033,8 +1220,8 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        int total = 0;
-        for (int[] w : mWindows) total += Cfg.windowMinutes(w);
+        // 并集：重叠的两段只算一份，别把 6 小时重叠段误判成「隐藏超过 12 小时」
+        int total = (int) Cfg.coveredMinutesPerDay(mWindows);
         if (total > 12 * 60) {
             new AlertDialog.Builder(this)
                     .setTitle("隐藏超过 12 小时")
@@ -1071,6 +1258,16 @@ public class MainActivity extends Activity {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
+    /** 底部版本号：读 AndroidManifest 的 versionName，别写死在代码里。 */
+    private String versionLabel() {
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.trim().isEmpty()) return "v" + vn.trim();
+        } catch (Throwable ignored) {
+        }
+        return "v?";
+    }
+
     // ==================== 动画 ====================
 
     private void playIntro() {
@@ -1090,6 +1287,8 @@ public class MainActivity extends Activity {
 
     private static String fmt(int minutes) {
         int m = ((minutes % 1440) + 1440) % 1440;
+        // 终点 1440 是「到当天结束」，显示 24:00 而不是绕回 00:00（语义混成起点）；存储值仍是 0..1440
+        if (minutes != 0 && m == 0) return "24:00";
         return String.format(Locale.US, "%02d:%02d", m / 60, m % 60);
     }
 

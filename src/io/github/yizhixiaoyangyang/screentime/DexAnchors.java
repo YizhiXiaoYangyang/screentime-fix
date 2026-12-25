@@ -45,6 +45,9 @@ final class DexAnchors {
     private DexAnchors() {
     }
 
+    /** A5：单个 dex 读入上限（64MB），防坏包/超大 entry 把模块进程内存吃光 */
+    private static final int MAX_DEX_BYTES = 64 * 1024 * 1024;
+
     static List<Hit> scan(String[] apkPaths, String[] modelTypeDescriptors) {
         Map<String, Hit> out = new LinkedHashMap<>();
         if (apkPaths == null || modelTypeDescriptors == null || modelTypeDescriptors.length == 0) {
@@ -59,20 +62,29 @@ final class DexAnchors {
             ZipFile zf = null;
             try {
                 zf = new ZipFile(path);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            try {
                 Enumeration<? extends ZipEntry> en = zf.entries();
                 while (en.hasMoreElements()) {
                     ZipEntry ze = en.nextElement();
                     String n = ze.getName();
-                    if (!n.startsWith("classes") || !n.endsWith(".dex")) continue;
-                    InputStream in = zf.getInputStream(ze);
+                    // A5：只认 classes.dex / classesN.dex
+                    if (!isDexEntry(n)) continue;
+                    InputStream in = null;
+                    // A5：逐个 entry 独立 try-catch，坏一个 dex 不拖累后面的
                     try {
+                        in = zf.getInputStream(ze);
                         byte[] dex = readAll(in);
-                        scanDex(dex, targets, out);
+                        if (dex != null) scanDex(dex, targets, out);
+                    } catch (Throwable ignored) {
                     } finally {
-                        try { in.close(); } catch (Throwable ignored) { }
+                        if (in != null) {
+                            try { in.close(); } catch (Throwable ignored) { }
+                        }
                     }
                 }
-            } catch (Throwable ignored) {
             } finally {
                 if (zf != null) {
                     try { zf.close(); } catch (Throwable ignored) { }
@@ -90,20 +102,27 @@ final class DexAnchors {
             ZipFile zf = null;
             try {
                 zf = new ZipFile(path);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            try {
                 Enumeration<? extends ZipEntry> en = zf.entries();
                 while (en.hasMoreElements()) {
                     ZipEntry ze = en.nextElement();
                     String n = ze.getName();
-                    if (!n.startsWith("classes") || !n.endsWith(".dex")) continue;
-                    InputStream in = zf.getInputStream(ze);
+                    if (!isDexEntry(n)) continue;
+                    InputStream in = null;
                     try {
+                        in = zf.getInputStream(ze);
                         byte[] dex = readAll(in);
-                        collectClassNames(dex, out);
+                        if (dex != null) collectClassNames(dex, out);
+                    } catch (Throwable ignored) {
                     } finally {
-                        try { in.close(); } catch (Throwable ignored) { }
+                        if (in != null) {
+                            try { in.close(); } catch (Throwable ignored) { }
+                        }
                     }
                 }
-            } catch (Throwable ignored) {
             } finally {
                 if (zf != null) {
                     try { zf.close(); } catch (Throwable ignored) { }
@@ -111,6 +130,29 @@ final class DexAnchors {
             }
         }
         return new ArrayList<>(out);
+    }
+
+    /** A5：只认 classes.dex / classesN.dex（N 全数字）；assets 等其它 entry 不看。 */
+    private static boolean isDexEntry(String n) {
+        if (n == null) return false;
+        if ("classes.dex".equals(n)) return true;
+        if (!n.startsWith("classes") || !n.endsWith(".dex")) return false;
+        int midLen = n.length() - "classes".length() - ".dex".length();
+        if (midLen <= 0) return false;
+        for (int i = "classes".length(); i < "classes".length() + midLen; i++) {
+            char ch = n.charAt(i);
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    }
+
+    /** A5：dex 表是否越界（size 为负 / 偏移或整表超出文件长度都判无效）。 */
+    private static boolean tableOk(byte[] dex, int size, int off, int elem) {
+        if (size < 0 || off < 0) return false;
+        if (size == 0) return true;
+        if (off >= dex.length) return false;
+        long end = (long) off + (long) size * (long) elem;
+        return end <= dex.length;
     }
 
     private static void collectClassNames(byte[] dex, Set<String> out) {
@@ -123,6 +165,10 @@ final class DexAnchors {
             int typeIdsOff = readInt(dex, 0x44);
             int classDefsSize = readInt(dex, 0x60);
             int classDefsOff = readInt(dex, 0x64);
+            // A5：表越界（坏包/截断）直接放弃这个 dex
+            if (!tableOk(dex, stringIdsSize, stringIdsOff, 4)
+                    || !tableOk(dex, typeIdsSize, typeIdsOff, 4)
+                    || !tableOk(dex, classDefsSize, classDefsOff, 32)) return;
             if (typeIdsSize <= 0 || typeIdsOff <= 0 || classDefsSize <= 0) return;
             for (int ci = 0; ci < classDefsSize; ci++) {
                 int cd = classDefsOff + ci * 32;
@@ -143,7 +189,11 @@ final class DexAnchors {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        while ((n = in.read(buf)) > 0) {
+            // A5：上限 64MB，超了直接放弃这个 dex（抛给外层逐个 entry 的 catch）
+            if (bos.size() + n > MAX_DEX_BYTES) throw new java.io.IOException("dex too large");
+            bos.write(buf, 0, n);
+        }
         return bos.toByteArray();
     }
 
@@ -161,6 +211,13 @@ final class DexAnchors {
             int methodIdsOff = readInt(dex, 0x5c);
             int classDefsSize = readInt(dex, 0x60);
             int classDefsOff = readInt(dex, 0x64);
+
+            // A5：头部各表的上界校验——任意一张表越界就判这个 dex 无效，别继续按坏偏移读
+            if (!tableOk(dex, stringIdsSize, stringIdsOff, 4)
+                    || !tableOk(dex, typeIdsSize, typeIdsOff, 4)
+                    || !tableOk(dex, protoIdsSize, protoIdsOff, 12)
+                    || !tableOk(dex, methodIdsSize, methodIdsOff, 8)
+                    || !tableOk(dex, classDefsSize, classDefsOff, 32)) return;
 
             if (typeIdsSize <= 0 || typeIdsOff <= 0 || classDefsSize <= 0) return;
 
@@ -193,6 +250,10 @@ final class DexAnchors {
                         int paramsOff = readInt(dex, po + 8);
                         if (!hit && paramsOff > 0) {
                             int pcount = readInt(dex, paramsOff);
+                            // A5：参数个数上界校验，防坏包 pcount 超大导致超长循环
+                            if (pcount > 200 || (long) paramsOff + 4L + (long) pcount * 2L > dex.length) {
+                                pcount = 0;
+                            }
                             for (int p = 0; p < pcount; p++) {
                                 int ti = readUShort(dex, paramsOff + 4 + p * 2);
                                 if (targetTypes.contains(ti)) {
@@ -211,7 +272,7 @@ final class DexAnchors {
                 if (cd + 32 > dex.length) break;
                 int classIdx = readInt(dex, cd);
                 int classDataOff = readInt(dex, cd + 24);
-                if (classDataOff <= 0) continue;
+                if (classDataOff <= 0 || classDataOff >= dex.length) continue;
                 String cls = typeDesc.get(classIdx);
                 if (cls == null) continue;
                 String dot = descToDot(cls);

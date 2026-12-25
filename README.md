@@ -10,6 +10,7 @@
 - 每日上限：时段裁完还超上限，就从最活跃的小时往下扣，排行榜、分类一起缩
 - 数字抖动：每段窗口起止各偏 ±0~5 分钟，同一天刷新几次看到的都一样
 - 反向加成：给总时长、单个 App、解锁次数加数字（v4.0「我在玩手机啊」）
+- 隐藏桌面图标：设置页里一个即时开关，把桌面入口藏起来，随时可恢复（v4.4）
 - 覆盖范围：统计详情页（日 / 周 / 月）、首页「健康使用手机」卡片、单应用详情、桌面和负一屏小组件
 - 不留破绽：首次解锁时间跟着挪，不会出现「0 分钟却解锁 12 次」
 - 不动数据：只改「设置」读取时显示的数字，关开关或卸载就恢复原样
@@ -30,6 +31,18 @@
 - 先裁（时间段 + 每日上限）再注入加成，两者可以同时开，加成不会被上限削掉
 - `appDetail`、`categoryDetail`（含分类里再挂的一层）、小时桶、总时长四处一起加，上期同量加
 - 加成是查询时实时算的，不落库；改回 0 就恢复真实显示
+
+## 隐藏桌面图标（v4.4）
+
+设置页里「生效范围」下面有一张「隐藏桌面图标」卡片，拨一下开关立即生效，不用点底部「保存」（它也不参与保存，改的不是配置）。
+
+- 隐藏后桌面和抽屉里的图标都会消失。**这是隐藏桌面入口，不是把 App 从系统里藏起来**——设置→应用列表、LSPosed 管理器里仍然看得到它
+- 恢复方式（三选一）：
+  1. LSPosed / Vector 管理器 → 模块 → 我真没玩手机 → 打开
+  2. 系统设置 → 应用 → 我真没玩手机 → 打开
+  3. adb 兜底：`am start -n io.github.yizhixiaoyangyang.screentime/.MainActivity`，或直接把组件改回启用：`pm setComponentEnabledSetting io.github.yizhixiaoyangyang.screentime/io.github.yizhixiaoyangyang.screentime.LauncherAlias 1 1`
+- 原理：桌面入口挂在 `LauncherAlias`（activity-alias）上，开关改的是这个 alias 的启用状态。状态存在系统的组件设置里，不写 SharedPreferences，所以即使被 adb 改过，回到页面时也会按实际状态自动对齐
+- 从旧版本升上来：桌面上的旧图标会变成新的 alias 图标，如果位置变了重新拖一下；隐藏后重新显示，图标可能回到抽屉而不是原来的桌面位置（HyperOS 桌面的行为）
 
 ## 安装
 
@@ -57,7 +70,7 @@ hook 端跑在「设置」进程里，按顺序读两条通道，谁先读到数
 1. `de.robv.android.xposed.XSharedPreferences("io.github.yizhixiaoyangyang.screentime", "stfix")`，每次 `reload()`，改完保存立刻能读到新值；
 2. 读不到就退到模块 App 里那个只读 ContentProvider（`content://io.github.yizhixiaoyangyang.screentime.config/conf`，`exported`、无自定义权限、只暴露 `query`），每次查询都是实时值。
 
-实测（Redmi / HyperOS 3 / LSPosed(Vector)）XSharedPreferences 在这个环境下读不到配置，返回空，所以实际生效的是 provider 通道；xprefs 那条留着，换到能读的环境会自动用回去。判别看 logcat：`[ScreenTimeFix] cfg via=xprefs` 或 `cfg via=provider`。
+实测（Redmi / HyperOS 3 / LSPosed(Vector)）XSharedPreferences 在这个环境下读不到配置，返回空，所以实际生效的是 provider 通道；xprefs 那条留着，换到能读的环境会自动用回去。判别看 logcat：通道选定打的是 `[ScreenTimeFix] cfg channel=xprefs keys=N` 或 `cfg channel=provider keys=N`，之后每次配置变化再打一条 `cfg via=xprefs …` / `cfg via=provider …` 的配置快照。
 
 老用户升级：第一次读配置时，如果新通道里一条配置都没有、而 `Settings.Global` 里还有 v3.0 的老值（读它不需要权限），会把这批老值一次性搬进来，配置不丢。之后系统设置里的 `stfix_*` 就再也不会被读写。
 
@@ -119,11 +132,13 @@ hook 端跑在「设置」进程里，按顺序读两条通道，谁先读到数
 sh build.sh
 ```
 
-需要 Android SDK（android.jar）、Xposed api-82.jar，以及一个自己的签名密钥（build.sh 里缺失时会自动生成 `eta.jks`）。
+需要 Android SDK（android.jar）、Xposed api-82.jar，以及一个自己的签名密钥（build.sh 缺省找 `stfix.jks`，不存在时会自动生成，alias/pass 默认 `stfix` / `changeit`，可用环境变量 `KS` / `KS_ALIAS` / `KS_PASS` 覆盖）。
 
 `tools/CoreTest.java` 是纯算法用例（跨零点、多段并集、边界、生效范围判定、抖动定种、上限扣减），构建前会先跑一遍。
 
-当前版本 v4.3（versionCode 19）。
+当前版本 v4.4（versionCode 20）。
+
+v4.4：加隐藏桌面图标（activity-alias，可随时恢复）；数字抖动不再跨零点回绕、设置页也不再把手上的抖动结果写回配置；重叠时间段按并集计算；周 / 月聚合天桶没有小时分布，按窗口覆盖比例等比例折减（近似）；解锁链路补第二条兜底（`UnlockDataEntityKt.asUnlockUsage`）；配置源一条配置都没读到时 fail-closed，不沿用内存里的旧值。
 
 v4.3：通用锚点修复——挂起方法的续体参数改为按真实类型继承判断（R8 混淆后的 `pg.c` 也能识别），补上解锁仓库层 `xa.u#b` 兜底；窗口终点选 23:59 按全天处理；周 / 月视图不再把天序号当小时改写「首次解锁」时间。
 
